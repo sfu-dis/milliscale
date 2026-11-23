@@ -236,6 +236,14 @@ allocate_retry:
                   size_code)
             .to_ptr();
 
+    // Update the pdest array that keeps track of the head object's pdest
+    auto* table = TableDescriptor::Get(w.fid);  // get the table associated with w
+    // does ensure_file_size hurt performance?
+    oidmgr->ensure_file_size(table->GetPdestFid(), w.oid + 1);
+    oidmgr->oid_put(table->GetPdestArray(), w.oid, pdest);
+
+    ASSERT(oidmgr->oid_get(table->GetPdestArray(), w.oid) == pdest);
+
     if (w.is_cold) {
       // Overwrite the entry to directly carry LSN
       MM::deallocate(*w.entry);

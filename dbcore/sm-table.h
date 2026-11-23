@@ -55,6 +55,10 @@ struct TableDescriptor {
   FID aux_fid_;
   oid_array* aux_array_;
 
+  // These arrays are to store pdest for the heads so we can reconstruct from logs if head is ever evicted
+  FID pdest_fid;
+  oid_array* pdest_array;
+
   TableDescriptor(std::string& name);
 
   void Initialize();
@@ -73,9 +77,16 @@ struct TableDescriptor {
   inline FID GetPersistentAddressFid() {
     return aux_fid_;
   }
+
+  // Not to be confused with the above function, which deals with keys. this function returns the pdest of the head obj
+  inline FID GetPdestFid() {
+    return pdest_fid;
+  }
   inline oid_array* GetPersistentAddressArray() {
     return aux_array_;
   }
   inline oid_array* GetTupleArray() { return tuple_array; }
+
+  inline oid_array* GetPdestArray() { return pdest_array; }
 };
 }  // namespace ermia

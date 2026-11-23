@@ -114,7 +114,6 @@ fat_ptr Object::Create(const varstr *tuple_value) {
   // Unique ptr here handles automatic cleanup. Also when it is freed (automatically), it just frees the VB
   // the memory pointed to by the VB is not touched, and thus all pointers are valid
   thread_local std::unique_ptr<VersionBuffer> buffer;
-  LOG(INFO) << "Using VersionBuffer";
   if (!buffer)
   {
     // current thread has not initialized buffer

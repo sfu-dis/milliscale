@@ -13,7 +13,10 @@ TableDescriptor::TableDescriptor(std::string& name)
       tuple_fid(0),
       tuple_array(nullptr),
       aux_fid_(0),
-      aux_array_(nullptr) {
+      aux_array_(nullptr),
+      pdest_fid(0),
+      pdest_array(nullptr)
+{
 }
 
 void TableDescriptor::Initialize() {
@@ -24,6 +27,10 @@ void TableDescriptor::Initialize() {
   // Dedicated array for keys
   aux_fid_ = oidmgr->create_file(true);
   aux_array_ = oidmgr->get_array(aux_fid_);
+
+  // Dedicated array for pdest of head
+  pdest_fid = oidmgr->create_file(true);
+  pdest_array = oidmgr->get_array(pdest_fid);
 }
 
 void TableDescriptor::SetPrimaryIndex(UnorderedIndex *index, const std::string &name) {
