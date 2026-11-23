@@ -980,7 +980,7 @@ start_over:
     ASSERT(head.asi_type() == 0);
     Object* old_desc = (Object *)head.offset();
     ASSERT(old_desc);
-    ASSERT(head.size_code() != INVALID_SIZE_CODE);
+    //ASSERT(head.size_code() != INVALID_SIZE_CODE);
     dbtuple *version = (dbtuple *)old_desc->GetPayload();
     auto csn = old_desc->GetCSN();
 
@@ -1017,7 +1017,10 @@ start_over:
   ASSERT(head.asi_type() == 0);
   Object *old_desc = (Object *)head.offset();
   ASSERT(old_desc);
-  ASSERT(head.size_code() != INVALID_SIZE_CODE);
+  //ASSERT(head.size_code() != INVALID_SIZE_CODE);
+  // TODO: we need to check if head was evicted here
+  if (head.tag() == 0 || head.tag() != old_desc->tag)
+    return NULL_PTR;
   dbtuple *version = (dbtuple *)old_desc->GetPayload();
   bool overwrite = false;
 
@@ -1171,7 +1174,9 @@ install:
             const uint32_t data_sz = value ? value->size() : 0;
             size_t alloc_size = align_up(sizeof(dbtuple) + data_sz);
             if (obj_size >= alloc_size) {
-              *new_obj_ptr = Object::InPlaceCreate(tail, value);
+              // Unsupported with new allocator, so pass 0 for invalid Object, scavenge should be disabled regardless
+              // for new allocator
+              *new_obj_ptr = Object::InPlaceCreate(tail, value, 0);
             } else {
               // Have to deallocate, unfortunately
               // TODO(tzwang): stress test this case
@@ -1218,6 +1223,29 @@ install:
   return NULL_PTR;
 }
 
+dbtuple *sm_oid_mgr::oid_get_version(oid_array *oa, OID o, TXN::xid_context *visitor_xc) {
+  for (const auto& item : TableDescriptor::name_map) {
+    auto* table = item.second;
+
+    if (table->GetTupleArray() == oa) {
+      return oid_get_version(
+          oa, table->GetPdestArray(), o, visitor_xc);
+    }
+  }
+
+  LOG(FATAL) << "No table found for tuple array";
+  return nullptr;
+}
+
+dbtuple* sm_oid_mgr::oid_get_version(FID f, OID o, TXN::xid_context* visitor_xc)
+{
+    ASSERT(f);
+    auto* table = TableDescriptor::Get(f);
+    ALWAYS_ASSERT(table);
+
+    return oid_get_version(get_array(f), table->GetPdestArray(), o, visitor_xc);
+}
+
 // Read a cold tuple -- assuming the OID array entry stores a log offset, i.e.,
 // permanent address
 dbtuple *sm_oid_mgr::oid_get_cold_tuple(oid_array *oa,
@@ -1231,7 +1259,7 @@ dbtuple *sm_oid_mgr::oid_get_cold_tuple(oid_array *oa,
 }
 
 // For tuple arrays only, i.e., entries are guaranteed to point to Objects.
-dbtuple *sm_oid_mgr::oid_get_version(oid_array *oa, OID o, TXN::xid_context *visitor_xc) {
+dbtuple *sm_oid_mgr::oid_get_version(oid_array *oa, oid_array* pdest_array, OID o, TXN::xid_context *visitor_xc) {
   fat_ptr *entry = oa->get(o);
 start_over:
   fat_ptr ptr = volatile_read(*entry);
@@ -1246,6 +1274,9 @@ start_over:
     return tuple;
   }
 
+  // This is used to recover if we find that curr_obj is invalid. prev_obj could technically also have been evicted,
+  // by the time we get to curr_obj. Thus, we create a copy in recovery_address so we can fallback
+  fat_ptr recovery_address = NULL_PTR;  // NULL_PTR for address
   Object *prev_obj = nullptr;
   while (ptr.offset()) {
     Object *cur_obj = nullptr;
@@ -1268,6 +1299,35 @@ start_over:
     ASSERT(ptr.asi_type() == 0);
     cur_obj = (Object *)ptr.offset();
     ::prefetch((const char*)cur_obj);
+
+    if (ptr.tag() == 0 || ptr.tag() != cur_obj->tag)
+    {
+      if (!prev_obj)
+      {
+        // head must have been evicted
+        // TODO: do we need to worry about synchronization
+        recovery_address = volatile_read(*pdest_array->get(o));  // oid_array->get returns a fat_ptr*; we want to dereference it here
+      }
+
+      // If no recovery information, then abort
+      if (recovery_address == NULL_PTR || recovery_address.asi_type() != fat_ptr::ASI_LOG) {
+        visitor_xc->xct->set_forced_abort(true);
+        return nullptr;
+      }
+
+      // pdest still stores size info
+      size_t bytes = align_up(sizeof(Object) + decode_size_aligned(recovery_address.size_code()));
+
+      void* storage = MM::allocate(bytes);
+      LOG_IF(FATAL, !storage) << "Unable to allocate reserved version";
+
+      Object* recovered_obj = new (storage) Object();
+      recovered_obj->SetPersistentAddress(recovery_address);
+
+      Object::LoadFromStorage(visitor_xc->xct, recovery_address, recovered_obj);
+      cur_obj = recovered_obj;
+    }
+
     tentative_next = cur_obj->GetNextVolatile();
     ASSERT(tentative_next.asi_type() == 0);
 
@@ -1293,6 +1353,7 @@ start_over:
       }
       return cur_obj->GetPinnedTuple(visitor_xc->xct);
     }
+    recovery_address = cur_obj->GetNextPersistent();
     ptr = tentative_next;
     prev_obj = cur_obj;
   }

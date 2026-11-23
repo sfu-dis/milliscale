@@ -32,7 +32,8 @@ rc_t BTreeOLCIndex<KeyLength>::Scan(transaction *t, const varstr &start_key,
                                     const varstr *end_key, ScanCallback &callback) {
   rc_t rc = {RC_INVALID};
   auto scan_get_version_cb = [&](FixedLengthKey<KeyLength> key, OID oid) -> bool {
-    dbtuple *tuple = oidmgr->oid_get_version(table_descriptor->GetTupleArray(), oid, t->GetXIDContext());
+    dbtuple *tuple = oidmgr->oid_get_version(table_descriptor->GetTupleArray(), table_descriptor->GetPdestArray(),
+                                            oid, t->GetXIDContext());
     varstr vv;
     volatile_write(rc._val, tuple ? t->DoTupleRead(tuple, &vv)._val : RC_FALSE);
     if (rc._val == RC_TRUE) {

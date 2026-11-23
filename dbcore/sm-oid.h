@@ -207,11 +207,9 @@ struct sm_oid_mgr {
     return UpdateTuple(get_array(f), o, value, updater_xc, new_obj_ptr);
   }
 
-  dbtuple *oid_get_version(FID f, OID o, TXN::xid_context *visitor_xc) {
-    ASSERT(f);
-    return oid_get_version(get_array(f), o, visitor_xc);
-  }
-  dbtuple *oid_get_version(oid_array *oa, OID o, TXN::xid_context *visitor_xc);
+  dbtuple *oid_get_version(FID f, OID o, TXN::xid_context *visitor_xc);
+  dbtuple* oid_get_version(oid_array* oa, OID o, TXN::xid_context* visitor_xc);  // overload for masstree
+  dbtuple *oid_get_version(oid_array *oa, oid_array* pdest_array, OID o, TXN::xid_context *visitor_xc);
   dbtuple *oid_get_cold_tuple(oid_array *oa, OID o, TXN::xid_context *visitor_xc);
 
   /* Helper function for oid_get_version to test visibility. Returns true if the

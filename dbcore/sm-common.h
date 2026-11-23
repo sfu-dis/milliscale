@@ -157,6 +157,8 @@ struct fat_ptr {
 
   uint8_t size_code() const { return _ptr & SIZE_MASK; }
 
+  uint8_t tag() const { return _ptr & SIZE_MASK; }  // Objects should use tag instead
+
   // return the ASI as a 16-bit number
   uint16_t asi() const { return (_ptr >> ASI_START_BIT) & ASI_MASK; }
 

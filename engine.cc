@@ -476,6 +476,7 @@ void UnorderedIndex::GetVersion(transaction *t, rc_t &rc, varstr &value,
   rc = {RC_INVALID};
 
   dbtuple *tuple = oidmgr->oid_get_version(table_descriptor->GetTupleArray(),
+                                            table_descriptor->GetPdestArray(),
                                            oid, t->GetXIDContext());
   volatile_write(rc._val,
                  tuple ? t->DoTupleRead(tuple, &value)._val : RC_FALSE);
@@ -632,7 +633,7 @@ rc_t Table::Insert(transaction &t, varstr *value, OID *out_oid) {
 
 rc_t Table::Read(transaction &t, OID oid, varstr *out_value) {
   auto *tuple =
-      oidmgr->oid_get_version(td->GetTupleArray(), oid, t.GetXIDContext());
+      oidmgr->oid_get_version(td->GetTupleArray(), td->GetPdestArray(), oid, t.GetXIDContext());
   rc_t rc = {RC_INVALID};
   if (tuple) {
     // Record exists

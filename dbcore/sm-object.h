@@ -36,8 +36,11 @@ struct Object {
   // commit.
   fat_ptr csn;
 
+  // Tag is filled in by allocators - uint8_t so it also fits in fat_ptr
+  uint8_t tag = 0;  // 0 represent invalid, but this should be modified by the allocating code
+
   static fat_ptr Create(const varstr* tuple_value);
-  static fat_ptr InPlaceCreate(Object *obj, const varstr* tuple_value);
+  static fat_ptr InPlaceCreate(Object *obj, const varstr* tuple_value, uint8_t tag);
 
   Object()
       : status(kStatusMemory),

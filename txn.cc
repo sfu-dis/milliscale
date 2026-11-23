@@ -234,7 +234,7 @@ allocate_retry:
     fat_ptr pdest =
         LSN::make(log->get_id(), lb_lsn + sizeof(dlog::log_block) + off, segnum,
                   size_code)
-            .to_ptr();
+            .to_ptr();  // Note that, logs still store the size (and in-memory objects store tags)
 
     // Update the pdest array that keeps track of the head object's pdest
     auto* table = TableDescriptor::Get(w.fid);  // get the table associated with w
@@ -372,10 +372,10 @@ OID transaction::Insert(TableDescriptor *td, bool cold, varstr *value,
   FID tuple_fid = td->GetTupleFid();
 
   fat_ptr new_head = Object::Create(value);
-  ASSERT(new_head.size_code() != INVALID_SIZE_CODE);
+  //ASSERT(new_head.size_code() != INVALID_SIZE_CODE);
   ASSERT(new_head.asi_type() == 0);
   auto *tuple = (dbtuple *)((Object *)new_head.offset())->GetPayload();
-  ASSERT(decode_size_aligned(new_head.size_code()) >= tuple->size);
+  //ASSERT(decode_size_aligned(new_head.size_code()) >= tuple->size);
   tuple->GetObject()->SetCSN(xid.to_ptr());
   OID oid = oidmgr->alloc_oid(tuple_fid);
   ALWAYS_ASSERT(oid != INVALID_OID);

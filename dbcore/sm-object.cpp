@@ -133,15 +133,20 @@ fat_ptr Object::Create(const varstr *tuple_value) {
     obj = static_cast<Object*>(buffer->allocate(alloc_sz));
   }
 
-  return InPlaceCreate(obj, tuple_value);
+  uint8_t object_tag = buffer->get_tag();
+
+  return InPlaceCreate(obj, tuple_value, object_tag);
 }
 
-fat_ptr Object::InPlaceCreate(Object *obj, const varstr *tuple_value) {
+fat_ptr Object::InPlaceCreate(Object *obj, const varstr *tuple_value, uint8_t tag) {
   // Calculate tuple size
   const uint32_t data_sz = tuple_value ? tuple_value->size() : 0;
   size_t alloc_sz = align_up(sizeof(dbtuple) + sizeof(Object) + data_sz);
 
   new (obj) Object();
+
+  // Assign Object tag with the tag given by the memory buffer
+  obj->tag = tag;
 
   // Tuple setup
   dbtuple *tuple = (dbtuple *)obj->GetPayload();
@@ -150,9 +155,11 @@ fat_ptr Object::InPlaceCreate(Object *obj, const varstr *tuple_value) {
     memcpy(tuple->get_value_start(), tuple_value->p, data_sz);
   }
 
+  // we are resuing the size_code bytes here to instead include the Object tag so we can validate a pointer
   size_t size_code = encode_size_aligned(alloc_sz);
   ASSERT(size_code != INVALID_SIZE_CODE);
-  return fat_ptr::make(obj, size_code, 0 /* 0: in-memory */);
+
+  return fat_ptr::make(obj, tag, 0 /* 0: in-memory */);
 }
 
 // Make sure the object has a valid csn/pdest
