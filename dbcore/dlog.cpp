@@ -884,6 +884,11 @@ log_block *tls_log::allocate_log_block(uint32_t payload_size,
       current_segment()->start_offset = current_lsn;
     }
   }
+  // Account for the header reserved at the start of each log buffer.
+  if (logbuf_offset == sizeof(io_block)) {
+    current_lsn += sizeof(io_block);
+  }
+
   ((io_block*) active_logbuf)->num ++;
 
   log_block *lb = (log_block *)(active_logbuf + logbuf_offset);

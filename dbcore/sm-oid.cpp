@@ -1323,8 +1323,7 @@ start_over:
 
       Object* recovered_obj = new (storage) Object();
       recovered_obj->SetPersistentAddress(recovery_address);
-
-      Object::LoadFromStorage(visitor_xc->xct, recovery_address, recovered_obj);
+      Object::SyncLoadFromStorage(visitor_xc->xct, recovery_address, recovered_obj);
       cur_obj = recovered_obj;
     }
 
@@ -1357,6 +1356,7 @@ start_over:
     ptr = tentative_next;
     prev_obj = cur_obj;
   }
+  LOG(ERROR) << "No visible version found: oid=" << o;
   return nullptr;  // No Visible records
 }
 
