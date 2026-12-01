@@ -8,6 +8,8 @@
 
 constexpr int VERSION_BUFFER_CAPACITY = 1 * ermia::config::MB;  // It might be a good idea to let caller pass capacity
                                               // (so threads can ensure enough memory)
+constexpr int INSPECT_ELEMENT_PAST_HEAD = 2;
+
 class VersionBuffer {
 public:
     VersionBuffer(char* memory)
@@ -19,34 +21,67 @@ public:
     {
         if (size == 0 || size > VERSION_BUFFER_CAPACITY) return nullptr;
         auto result = ringbuffer_.try_reserve(size);
-        if (!result)
+        if (!result && tag == 255)
         {
             // basically, if we weren't able to allocate, then we probably need to evict, thus increment the generation
-            // tag. Technically, this could use up generations in case we fail to evict later, but that is less
-            // likely. We still need to be careful as we don't have many generation numbers to give out
-            if (tag == 255) return nullptr;
-            ++tag;
+            // tag
+            return nullptr;
         }
 
         // result is nullptr if we have no space; must evict
-
-        // TODO: remove; Temporary version should not evict so we can test pathway
         while (!result)
         {
-            auto* first_element = ringbuffer_.peek_front();
-            if (!first_element) return nullptr;
+            void* current_element = nullptr;
 
-            // for now, lets assume we store Objects. Then, we would have gotten back Object*
-            auto* first_obj = static_cast<ermia::Object*>(first_element);
+            uint64_t location = 0;
+            uint64_t candidate_start = 0;  // we will use this to track where to start evicting from. this helps
+                                            // with evicting multiple objects
+            uint64_t candidate_bytes = 0;  // bytes we got from evicting one or more objects
+            uint64_t candidate_free_bytes = 0;  // any free regions we are using from inbetween
+            uint64_t blocked_objects = 0;
+            const uint64_t scan_length = ringbuffer_.scan_length();  // to keep this scan from wrapping around
 
-            // TODO: we should find a better way if not commited yet, so we don't end up using a new backing container
-            if (first_obj->GetCSN().asi_type() != ermia::fat_ptr::ASI_CSN)
-                return nullptr;
+            // we may need to evict multiple objects to get enough size
+            while (candidate_bytes < size && blocked_objects < INSPECT_ELEMENT_PAST_HEAD && location < scan_length)
+            {
+                // because we guard by scan_length, we know we won't have a wrapping behavior in the ring
+                uint64_t hole = ringbuffer_.free_bytes_at(location);
+                if (hole != 0)
+                {
+                    // so, our location fell inbetween a free region
+                    if (candidate_bytes == 0) candidate_start = location;
 
-            auto* tuple = reinterpret_cast<ermia::dbtuple*>(first_obj->GetPayload());
-            uint64_t bytes = ermia::align_up(sizeof(ermia::Object) + sizeof(ermia::dbtuple) + tuple->size);
-            if (!ringbuffer_.evict(bytes)) return nullptr;
-            result = ringbuffer_.try_reserve(size);
+                    candidate_bytes += hole;
+                    candidate_free_bytes += hole;
+                    location += hole;
+                    continue;
+                }
+                current_element = ringbuffer_.peek_at(location);  // starts with location = 0, which is head
+                if (!current_element) return nullptr;
+                auto* obj = static_cast<ermia::Object*>(current_element);
+                auto* tuple = reinterpret_cast<ermia::dbtuple*>(obj->GetPayload());
+                uint64_t bytes = ermia::align_up(sizeof(ermia::Object) + sizeof(ermia::dbtuple) + tuple->size);
+
+                if (obj->GetCSN().asi_type() != ermia::fat_ptr::ASI_CSN) {
+                    // Current object is not commited yet, we should try the next one
+                    candidate_bytes = 0;  // reset, since we need a contiguous list of objects to evict
+                    candidate_free_bytes = 0;
+                    blocked_objects++;
+                }
+                else {
+                    if (candidate_bytes == 0) candidate_start = location;
+                    candidate_bytes += bytes;
+                }
+
+                location += bytes;
+            }
+
+            if (candidate_bytes < size) return nullptr;
+
+            // we scanned before to find all the objects we can evict (contiguous). replace them
+            result = ringbuffer_.replace(candidate_start, candidate_bytes, candidate_free_bytes, size);
+            if (result) ++tag;
+            return result;
         }
 
         return result;
