@@ -118,6 +118,8 @@ fat_ptr Object::Create(const varstr *tuple_value) {
   {
     // current thread has not initialized buffer
     char* memory = (char*)MM::allocate_onnode(VERSION_BUFFER_CAPACITY);
+    LOG_IF(FATAL, !memory)
+    << "Unable to allocate version-buffer backing region";
     LOG(INFO) << "Initialized thread's version buffer at "
           << static_cast<void*>(memory);
     buffer = std::make_unique<VersionBuffer>(memory);
@@ -127,14 +129,17 @@ fat_ptr Object::Create(const varstr *tuple_value) {
   if (!obj)
   {
     // Need a new backing region
-    LOG(INFO) << "New backing region";
+    LOG(INFO) << "New backing region; tag=" << static_cast<unsigned>(buffer->get_tag());
     char* memory = (char*)MM::allocate_onnode(VERSION_BUFFER_CAPACITY);
+    LOG_IF(FATAL, !memory)
+    << "Unable to allocate version-buffer backing region";
     buffer = std::make_unique<VersionBuffer>(memory);
     obj = static_cast<Object*>(buffer->allocate(alloc_sz));
   }
 
   uint8_t object_tag = buffer->get_tag();
-
+  LOG_IF(FATAL, !obj)
+      << "Version allocation failed in fresh backing region";
   return InPlaceCreate(obj, tuple_value, object_tag);
 }
 

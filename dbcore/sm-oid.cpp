@@ -1305,7 +1305,7 @@ start_over:
       if (!prev_obj)
       {
         // head must have been evicted
-        // TODO: do we need to worry about synchronization
+        // TODO(tleon): do we need to worry about synchronization
         recovery_address = volatile_read(*pdest_array->get(o));  // oid_array->get returns a fat_ptr*; we want to dereference it here
       }
 
