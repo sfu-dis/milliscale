@@ -6,9 +6,9 @@
 #include "../tuple.h"
 #include "sm-config.h"
 
-constexpr int VERSION_BUFFER_CAPACITY = 1 * ermia::config::MB;  // It might be a good idea to let caller pass capacity
+constexpr int VERSION_BUFFER_CAPACITY = 200 * ermia::config::MB;  // It might be a good idea to let caller pass capacity
                                               // (so threads can ensure enough memory)
-constexpr int INSPECT_ELEMENT_PAST_HEAD = 2;
+constexpr int INSPECT_ELEMENT_PAST_HEAD = 50;
 
 class VersionBuffer {
 public:
@@ -29,21 +29,19 @@ public:
         }
 
         // result is nullptr if we have no space; must evict
-        while (!result)
-        {
+        while (!result) {
             void* current_element = nullptr;
 
             uint64_t location = 0;
             uint64_t candidate_start = 0;  // we will use this to track where to start evicting from. this helps
-                                            // with evicting multiple objects
+            // with evicting multiple objects
             uint64_t candidate_bytes = 0;  // bytes we got from evicting one or more objects
             uint64_t candidate_free_bytes = 0;  // any free regions we are using from inbetween
             uint64_t blocked_objects = 0;
             const uint64_t scan_length = ringbuffer_.scan_length();  // to keep this scan from wrapping around
 
             // we may need to evict multiple objects to get enough size
-            while (candidate_bytes < size && blocked_objects < INSPECT_ELEMENT_PAST_HEAD && location < scan_length)
-            {
+            while (candidate_bytes < size && blocked_objects < INSPECT_ELEMENT_PAST_HEAD && location < scan_length) {
                 // because we guard by scan_length, we know we won't have a wrapping behavior in the ring
                 uint64_t hole = ringbuffer_.free_bytes_at(location);
                 if (hole != 0)
@@ -62,7 +60,7 @@ public:
                 auto* tuple = reinterpret_cast<ermia::dbtuple*>(obj->GetPayload());
                 uint64_t bytes = ermia::align_up(sizeof(ermia::Object) + sizeof(ermia::dbtuple) + tuple->size);
 
-                if (obj->GetCSN().asi_type() != ermia::fat_ptr::ASI_CSN) {
+                if (!can_evict(obj)) {
                     // Current object is not commited yet, we should try the next one
                     candidate_bytes = 0;  // reset, since we need a contiguous list of objects to evict
                     candidate_free_bytes = 0;
@@ -90,6 +88,19 @@ public:
     uint8_t get_tag() const
     {
         return tag;
+    }
+
+    // Helper to see if obj is still XID, or if a log address and whether flushed to file
+    static bool can_evict(ermia::Object* obj) {
+        const auto csn = obj->GetCSN();
+        if (csn.asi_type() != ermia::fat_ptr::ASI_CSN)
+            return false;  // not committed yet
+
+        // we check for both if it is a log and if the offset is greater which is an indication that log flushed
+        // currently, we might have a situation where its commited but not flushed
+        // TODO(tleon): we should incorporate the copy from log buffer into SyncLoadFromStorage, then simplify this
+        return obj->GetPersistentAddress().asi_type() == ermia::fat_ptr::ASI_LOG && ermia::CSN::from_ptr(csn).offset() <
+            ermia::pcommit::global_upto_csn.load(std::memory_order_acquire);
     }
 
 private:
