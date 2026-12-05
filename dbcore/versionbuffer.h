@@ -8,12 +8,12 @@
 
 constexpr int VERSION_BUFFER_CAPACITY = 200 * ermia::config::MB;  // It might be a good idea to let caller pass capacity
                                               // (so threads can ensure enough memory)
-constexpr int INSPECT_ELEMENT_PAST_HEAD = 50;
+constexpr int INSPECT_ELEMENT_PAST_HEAD = 300;
 
 class VersionBuffer {
 public:
     VersionBuffer(char* memory)
-        : ringbuffer_(memory, VERSION_BUFFER_CAPACITY), tag(1)
+        : ringbuffer_(memory, VERSION_BUFFER_CAPACITY), tag(1), scan_cursor(0)
     {
     }
 
@@ -32,13 +32,18 @@ public:
         while (!result) {
             void* current_element = nullptr;
 
-            uint64_t location = 0;
+            const uint64_t scan_length = ringbuffer_.scan_length();  // to keep this scan from wrapping around
+
+            if (scan_cursor >= scan_length)
+                scan_cursor = 0;
+            uint64_t location = scan_cursor;  // start scanning from the previous end position
             uint64_t candidate_start = 0;  // we will use this to track where to start evicting from. this helps
             // with evicting multiple objects
             uint64_t candidate_bytes = 0;  // bytes we got from evicting one or more objects
             uint64_t candidate_free_bytes = 0;  // any free regions we are using from inbetween
             uint64_t blocked_objects = 0;
-            const uint64_t scan_length = ringbuffer_.scan_length();  // to keep this scan from wrapping around
+
+            const uint64_t search_start = location;
 
             // we may need to evict multiple objects to get enough size
             while (candidate_bytes < size && blocked_objects < INSPECT_ELEMENT_PAST_HEAD && location < scan_length) {
@@ -78,7 +83,11 @@ public:
 
             // we scanned before to find all the objects we can evict (contiguous). replace them
             result = ringbuffer_.replace(candidate_start, candidate_bytes, candidate_free_bytes, size);
-            if (result) ++tag;
+            if (result)
+            {
+                ++tag;
+                scan_cursor = candidate_start + candidate_bytes;  // put cursor to the end of newly replaced objects
+            }
             return result;
         }
 
@@ -108,6 +117,9 @@ private:
     uint8_t tag;  // this is a generation number, we will use this to validate object pointer
                 // 0 is invalid, 1-255 values so we can safely store in fat_ptr size
                 // we increment by 1 whenever we evict, so think of starting a new generation
+
+    uint64_t scan_cursor;  // we use this to keep track of the latest eviction location so we can keep evicting
+                                  // older versions rather than the newly replaced ones
 };
 
 #endif //MILLISCALE_VERSIONBUFFER_H
