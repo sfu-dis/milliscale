@@ -22,15 +22,27 @@ uint64_t *allocated_node_memory = nullptr;
 static uint64_t thread_local tls_allocated_node_memory CACHE_ALIGNED;
 static const uint64_t tls_node_memory_mb = 200;
 
+// VersionBuffer tracking
+uint64_t *allocated_version_buffer_memory = nullptr;
+
 void prepare_node_memory() {
   if (!config::tls_alloc) {
     return;
   }
 
+  // We would like to reserved memory necessary for VBs per thread
+  const uint64_t bytes = static_cast<uint64_t>(thread::PerNodeThreadPool::max_threads_per_node)
+                              * config::VERSION_BUFFER_CAPACITY;
+  ALWAYS_ASSERT(bytes <= config::node_memory_gb * config::GB);
+
   ALWAYS_ASSERT(config::numa_nodes);
   allocated_node_memory =
       (uint64_t *)malloc(sizeof(uint64_t) * config::numa_nodes);
   node_memory = (char **)malloc(sizeof(char *) * config::numa_nodes);
+
+  // VersionBuffer memory stuff
+  allocated_version_buffer_memory = (uint64_t *)malloc(sizeof(uint64_t) * config::numa_nodes);
+
   std::vector<std::future<void> > futures;
   LOG(INFO) << "Will run and allocate on " << config::numa_nodes << " nodes, "
             << config::node_memory_gb << "GB each";
@@ -38,7 +50,7 @@ void prepare_node_memory() {
     LOG(INFO) << "Allocating " << config::node_memory_gb << "GB on node " << i;
     auto f = [=] {
       ALWAYS_ASSERT(config::node_memory_gb);
-      allocated_node_memory[i] = 0;
+      allocated_node_memory[i] = bytes;
       numa_set_preferred(i);
       node_memory[i] = (char *)mmap(
           nullptr, config::node_memory_gb * config::GB, PROT_READ | PROT_WRITE,
@@ -47,6 +59,9 @@ void prepare_node_memory() {
                os_error, errno, "Unable to allocate huge pages");
       ALWAYS_ASSERT(node_memory[i]);
       LOG(INFO) << "Allocated " << config::node_memory_gb << "GB on node " << i;
+
+      LOG(INFO) << "Reserving " << bytes << " for VersionBuffers";
+      allocated_version_buffer_memory[i] = 0;  // so, 0 to bytes are to be used for VBs
     };
     futures.push_back(std::async(std::launch::async, f));
   }
@@ -182,6 +197,18 @@ void *allocate_onnode(size_t size) {
   ALWAYS_ASSERT(node < config::numa_nodes);
   auto offset = __sync_fetch_and_add(&allocated_node_memory[node], size);
   if (likely(offset + size <= config::node_memory_gb * config::GB)) {
+    return node_memory[node] + offset;
+  }
+  return nullptr;
+}
+
+// Allocate from VersionBuffer's reserved memory
+void *allocate_version_buffer() {
+  const uint64_t bytes = thread::PerNodeThreadPool::max_threads_per_node * config::VERSION_BUFFER_CAPACITY;
+  auto node = numa_node_of_cpu(sched_getcpu());
+  ALWAYS_ASSERT(node < config::numa_nodes);
+  auto offset = __sync_fetch_and_add(&allocated_version_buffer_memory[node], config::VERSION_BUFFER_CAPACITY);
+  if (likely(offset + config::VERSION_BUFFER_CAPACITY <= bytes)) {
     return node_memory[node] + offset;
   }
   return nullptr;

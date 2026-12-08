@@ -19,6 +19,9 @@ static const uint64_t GB = MB * 1024;
 
 static const std::string old_log_suffix = "_old";
 
+// VersionBuffer
+constexpr uint64_t VERSION_BUFFER_CAPACITY = 200ULL * MB;
+
 // Common settings
 extern bool tls_alloc;
 extern bool threadpool;

@@ -117,11 +117,12 @@ fat_ptr Object::Create(const varstr *tuple_value) {
   if (!buffer)
   {
     // current thread has not initialized buffer
-    char* memory = (char*)MM::allocate_onnode(VERSION_BUFFER_CAPACITY);
-    LOG_IF(FATAL, !memory)
-    << "Unable to allocate version-buffer backing region";
-    LOG(INFO) << "Initialized thread's version buffer at "
-          << static_cast<void*>(memory);
+    char* memory = (char*)MM::allocate_version_buffer();
+    if (!memory) {
+      memory = (char*)MM::allocate_onnode(config::VERSION_BUFFER_CAPACITY);
+    }
+    LOG_IF(FATAL, !memory) << "Unable to allocate version-buffer backing region";
+
     buffer = std::make_unique<VersionBuffer>(memory);
   }
 
@@ -130,7 +131,7 @@ fat_ptr Object::Create(const varstr *tuple_value) {
   {
     // Need a new backing region
     LOG(INFO) << "New backing region; tag=" << static_cast<unsigned>(buffer->get_tag());
-    char* memory = (char*)MM::allocate_onnode(VERSION_BUFFER_CAPACITY);
+    char* memory = (char*)MM::allocate_onnode(ermia::config::VERSION_BUFFER_CAPACITY);
     LOG_IF(FATAL, !memory)
     << "Unable to allocate version-buffer backing region";
     buffer = std::make_unique<VersionBuffer>(memory);

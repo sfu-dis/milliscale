@@ -6,20 +6,20 @@
 #include "../tuple.h"
 #include "sm-config.h"
 
-constexpr int VERSION_BUFFER_CAPACITY = 200 * ermia::config::MB;  // It might be a good idea to let caller pass capacity
+  // It might be a good idea to let caller pass capacity
                                               // (so threads can ensure enough memory)
 constexpr int INSPECT_ELEMENT_PAST_HEAD = 300;
 
 class VersionBuffer {
 public:
     VersionBuffer(char* memory)
-        : ringbuffer_(memory, VERSION_BUFFER_CAPACITY), tag(1), scan_cursor(0)
+        : ringbuffer_(memory, ermia::config::VERSION_BUFFER_CAPACITY), tag(1), scan_cursor(0)
     {
     }
 
     void* allocate(size_t size)
     {
-        if (size == 0 || size > VERSION_BUFFER_CAPACITY) return nullptr;
+        if (size == 0 || size > ermia::config::VERSION_BUFFER_CAPACITY) return nullptr;
         auto result = ringbuffer_.try_reserve(size);
         if (!result && tag == 255)
         {

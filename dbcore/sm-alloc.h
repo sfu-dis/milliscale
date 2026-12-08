@@ -90,5 +90,6 @@ void prepare_node_memory();
 void *allocate(size_t size);
 void deallocate(fat_ptr p);
 void *allocate_onnode(size_t size);
+void *allocate_version_buffer();
 }  // namespace MM
 }  // namespace ermia
