@@ -1,32 +1,36 @@
 #ifndef MILLISCALE_VERSIONBUFFER_H
 #define MILLISCALE_VERSIONBUFFER_H
+#include <atomic>
+
 #include "ringbuffer.h"
 #include "serial.h"
 #include "sm-object.h"
 #include "../tuple.h"
 #include "sm-config.h"
 
-  // It might be a good idea to let caller pass capacity
-                                              // (so threads can ensure enough memory)
+// Metadata
+constexpr uint64_t METADATA_COUNT = ermia::config::VERSION_BUFFER_CAPACITY / DEFAULT_ALIGNMENT;  // valid start addr
+constexpr uint64_t RING_OFFSET = ermia::align_up(METADATA_COUNT * sizeof(std::atomic<uint8_t>), DEFAULT_ALIGNMENT);
+constexpr uint64_t RING_CAPACITY = ermia::config::VERSION_BUFFER_CAPACITY - RING_OFFSET;
+
 constexpr int INSPECT_ELEMENT_PAST_HEAD = 300;
 
 class VersionBuffer {
 public:
     VersionBuffer(char* memory)
-        : ringbuffer_(memory, ermia::config::VERSION_BUFFER_CAPACITY), tag(1), scan_cursor(0)
+        : metadata_array(reinterpret_cast<std::atomic<uint8_t> *>(memory)), ring_start(memory + RING_OFFSET),
+        ringbuffer_(memory + RING_OFFSET, RING_CAPACITY), scan_cursor(0)
     {
+        for (uint64_t i = 0; i < METADATA_COUNT; ++i)
+        {
+            new (&metadata_array[i]) std::atomic<uint8_t>(0);  // initialize each value to 0
+        }
     }
 
     void* allocate(size_t size)
     {
-        if (size == 0 || size > ermia::config::VERSION_BUFFER_CAPACITY) return nullptr;
+        if (size == 0 || size > RING_CAPACITY) return nullptr;
         auto result = ringbuffer_.try_reserve(size);
-        if (!result && tag == 255)
-        {
-            // basically, if we weren't able to allocate, then we probably need to evict, thus increment the generation
-            // tag
-            return nullptr;
-        }
 
         // result is nullptr if we have no space; must evict
         while (!result) {
@@ -65,7 +69,7 @@ public:
                 auto* tuple = reinterpret_cast<ermia::dbtuple*>(obj->GetPayload());
                 uint64_t bytes = ermia::align_up(sizeof(ermia::Object) + sizeof(ermia::dbtuple) + tuple->size);
 
-                if (!can_evict(obj)) {
+                if (!can_evict(obj) || metadata_for(obj).load(std::memory_order_relaxed) == 255) {
                     // Current object is not commited yet, we should try the next one
                     candidate_bytes = 0;  // reset, since we need a contiguous list of objects to evict
                     candidate_free_bytes = 0;
@@ -81,11 +85,34 @@ public:
 
             if (candidate_bytes < size) return nullptr;
 
-            // we scanned before to find all the objects we can evict (contiguous). replace them
+            // we scanned before to find all the objects we can evict (contiguous). lets mark all the metadata
+            // up to it
+            // TODO(tleon): probably should check if better to optimistically mark them when we first walk through this
+            uint64_t position = candidate_start;
+            uint64_t end = candidate_start + candidate_bytes;
+
+            while (position < end)
+            {
+                // skip if a hole in the list
+                uint64_t hole = ringbuffer_.free_bytes_at(position);
+                if (hole != 0)
+                {
+                    position += hole;
+                    continue;
+                }
+
+                auto* obj = static_cast<ermia::Object*>(ringbuffer_.peek_at(position));
+                auto* tuple = reinterpret_cast<ermia::dbtuple*>(obj->GetPayload());
+                uint64_t bytes = ermia::align_up(sizeof(ermia::Object) + sizeof(ermia::dbtuple) + tuple->size);
+
+                metadata_for(obj).fetch_add(1, std::memory_order_relaxed);
+                position += bytes;
+            }
+
+            // then, replace them
             result = ringbuffer_.replace(candidate_start, candidate_bytes, candidate_free_bytes, size);
             if (result)
             {
-                ++tag;
                 scan_cursor = candidate_start + candidate_bytes;  // put cursor to the end of newly replaced objects
             }
             return result;
@@ -94,9 +121,10 @@ public:
         return result;
     }
 
-    uint8_t get_tag() const
+    std::atomic<uint8_t>& metadata_for(void* address)
     {
-        return tag;
+        const auto offset = static_cast<char*>(address) - ring_start;
+        return metadata_array[offset / DEFAULT_ALIGNMENT];
     }
 
     // Helper to see if obj is still XID, or if a log address and whether flushed to file
@@ -113,13 +141,13 @@ public:
     }
 
 private:
+    std::atomic<uint8_t> *metadata_array;  // readers use version_buffer_base to access this even if VB pointer out
+                                            // of scope
+    char* ring_start;
     RingBuffer ringbuffer_;
-    uint8_t tag;  // this is a generation number, we will use this to validate object pointer
-                // 0 is invalid, 1-255 values so we can safely store in fat_ptr size
-                // we increment by 1 whenever we evict, so think of starting a new generation
 
     uint64_t scan_cursor;  // we use this to keep track of the latest eviction location so we can keep evicting
-                                  // older versions rather than the newly replaced ones
+    // older versions rather than the newly replaced ones
 };
 
 #endif //MILLISCALE_VERSIONBUFFER_H

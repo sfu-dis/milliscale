@@ -26,6 +26,7 @@
 #include "sm-config.h"
 #include "sm-table.h"
 #include "sm-object.h"
+#include "versionbuffer.h"
 
 namespace ermia {
 
@@ -1009,6 +1010,32 @@ install:
   }
 }
 
+
+// This is for readers to find if fat_ptr valid in VersionBuffer
+bool version_pointer_valid(fat_ptr ptr)
+{
+  if (!ptr.offset() || ptr.tag() == 0)
+    return false;
+
+  auto* address = reinterpret_cast<void*>(ptr.offset());
+  char* base = MM::version_buffer_base(address);
+  if (!base)
+    return false;
+
+  uintptr_t value = reinterpret_cast<uintptr_t>(address);
+  uintptr_t storage = reinterpret_cast<uintptr_t>(base) + RING_OFFSET;
+  if (value < storage)
+    return false;
+
+  uintptr_t offset = value - storage;
+  if (offset >= RING_CAPACITY || offset % DEFAULT_ALIGNMENT != 0)
+    return false;
+
+  auto* metadata = reinterpret_cast<std::atomic<uint8_t>*>(base);
+
+  return metadata[offset / DEFAULT_ALIGNMENT].load(std::memory_order_acquire) == ptr.tag();
+}
+
 fat_ptr sm_oid_mgr::UpdateTuple(oid_array *oa, OID o, const varstr *value,
                                 TXN::xid_context *updater_xc, fat_ptr *new_obj_ptr) {
   auto *ptr = oa->get(o);
@@ -1018,8 +1045,8 @@ start_over:
   Object *old_desc = (Object *)head.offset();
   ASSERT(old_desc);
   //ASSERT(head.size_code() != INVALID_SIZE_CODE);
-  // TODO: we need to check if head was evicted here
-  if (head.tag() == 0 || head.tag() != old_desc->tag)
+  // TODO(tleon): we need to check if head was evicted here
+  if (!version_pointer_valid(head))
     return NULL_PTR;
   dbtuple *version = (dbtuple *)old_desc->GetPayload();
   bool overwrite = false;
@@ -1300,7 +1327,7 @@ start_over:
     cur_obj = (Object *)ptr.offset();
     ::prefetch((const char*)cur_obj);
 
-    if (ptr.tag() == 0 || ptr.tag() != cur_obj->tag)
+    if (!version_pointer_valid(ptr))
     {
       if (!prev_obj)
       {

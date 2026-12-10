@@ -91,5 +91,8 @@ void *allocate(size_t size);
 void deallocate(fat_ptr p);
 void *allocate_onnode(size_t size);
 void *allocate_version_buffer();
+
+// For readers to look up base for a VersionBuffer so they can match object tag
+char* version_buffer_base(void* address);
 }  // namespace MM
 }  // namespace ermia

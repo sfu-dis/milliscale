@@ -118,29 +118,21 @@ fat_ptr Object::Create(const varstr *tuple_value) {
   {
     // current thread has not initialized buffer
     char* memory = (char*)MM::allocate_version_buffer();
-    if (!memory) {
-      memory = (char*)MM::allocate_onnode(config::VERSION_BUFFER_CAPACITY);
-    }
     LOG_IF(FATAL, !memory) << "Unable to allocate version-buffer backing region";
 
     buffer = std::make_unique<VersionBuffer>(memory);
   }
 
   Object *obj = static_cast<Object*>(buffer->allocate(alloc_sz));
-  if (!obj)
-  {
-    // Need a new backing region
-    LOG(INFO) << "New backing region; tag=" << static_cast<unsigned>(buffer->get_tag());
-    char* memory = (char*)MM::allocate_onnode(ermia::config::VERSION_BUFFER_CAPACITY);
-    LOG_IF(FATAL, !memory)
-    << "Unable to allocate version-buffer backing region";
-    buffer = std::make_unique<VersionBuffer>(memory);
-    obj = static_cast<Object*>(buffer->allocate(alloc_sz));
-  }
+  LOG_IF(FATAL, !obj) << "Version buffer could not satisfy the allocation of " << alloc_sz << " bytes";
+  auto& entry = buffer->metadata_for(obj);  // all tags are now stored in metadata region
+  uint8_t object_tag = entry.load(std::memory_order_relaxed);  // find out the current tag for the object's location
 
-  uint8_t object_tag = buffer->get_tag();
-  LOG_IF(FATAL, !obj)
-      << "Version allocation failed in fresh backing region";
+  if (object_tag == 0)
+  {
+    object_tag = 1;
+    entry.store(object_tag, std::memory_order_relaxed);
+  }
   return InPlaceCreate(obj, tuple_value, object_tag);
 }
 

@@ -54,7 +54,7 @@ void prepare_node_memory() {
       numa_set_preferred(i);
       node_memory[i] = (char *)mmap(
           nullptr, config::node_memory_gb * config::GB, PROT_READ | PROT_WRITE,
-          MAP_ANONYMOUS | MAP_PRIVATE | MAP_HUGETLB | MAP_POPULATE, -1, 0);
+          MAP_ANONYMOUS | MAP_PRIVATE | MAP_POPULATE, -1, 0);
       THROW_IF(node_memory[i] == nullptr or node_memory[i] == MAP_FAILED,
                os_error, errno, "Unable to allocate huge pages");
       ALWAYS_ASSERT(node_memory[i]);
@@ -229,6 +229,27 @@ void deallocate(fat_ptr p) {
     tls_free_object_pool = new TlsFreeObjectPool;
   }
   tls_free_object_pool->Put(p);
+}
+
+char* version_buffer_base(void* address)
+{
+  const auto value = reinterpret_cast<uintptr_t>(address);
+  const uint64_t capacity = config::VERSION_BUFFER_CAPACITY;
+  const uint64_t bytes = thread::PerNodeThreadPool::max_threads_per_node * capacity;
+
+  // This would just find the first node that contains the address?
+  for (int i = 0; i < config::numa_nodes; i++) {
+    const auto base = reinterpret_cast<uintptr_t>(node_memory[i]);
+
+    if (value >= base && value - base < bytes)
+    {
+      // the memory for each node is non-overlapping so this works fine
+      const auto chunk_index = (value - base) / capacity;
+      return node_memory[i] + chunk_index * capacity;
+    }
+  }
+
+  return nullptr;
 }
 }  // namespace MM
 }  // namespace ermia
