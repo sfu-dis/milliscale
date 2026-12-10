@@ -13,7 +13,7 @@ constexpr uint64_t METADATA_COUNT = ermia::config::VERSION_BUFFER_CAPACITY / DEF
 constexpr uint64_t RING_OFFSET = ermia::align_up(METADATA_COUNT * sizeof(std::atomic<uint8_t>), DEFAULT_ALIGNMENT);
 constexpr uint64_t RING_CAPACITY = ermia::config::VERSION_BUFFER_CAPACITY - RING_OFFSET;
 
-constexpr int INSPECT_ELEMENT_PAST_HEAD = 300;
+constexpr int INSPECT_ELEMENT_PAST_HEAD = 50;
 
 class VersionBuffer {
 public:
