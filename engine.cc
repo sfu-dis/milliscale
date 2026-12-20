@@ -35,14 +35,30 @@ dlog::tls_log *GetLog() {
   ALWAYS_ASSERT(count <= dlog::tlogs.size());
   dlog::tls_log *tlog_ptr = dlog::tlogs[worker_id % count];
 
-  if (ermia::config::flusher_thread && !affinity_set) {
-    uint32_t cpu = sched_getcpu();
-    for (uint32_t i = 0; i < ermia::config::s3_bucket_names.size(); ++i) {
-      tlog_ptr->write_thread_task[i].set_affinity(cpu);
-    }
+  if (!affinity_set) {
+    // Keep the log's I/O helper threads (if any) close to this worker
+    tlog_ptr->io_ctx->set_affinity(sched_getcpu());
     affinity_set = true;
   }
   return tlog_ptr;
+}
+
+static io::Options MakeIOOptions() {
+  io::Options opts;
+  opts.local_dir = config::log_dir;
+  if (!config::enable_s3) {
+    opts.kind = io::Options::Kind::kLocal;
+    opts.null_log = config::null_log_device;
+    return opts;
+  }
+  opts.kind = io::Options::Kind::kS3;
+  opts.local_cache_hit_pct = config::buffer_hit_rate;
+  opts.buckets = config::s3_bucket_names;
+  opts.general_bucket = config::is_general_bucket;
+  opts.remote_mode = config::default_flusher
+                         ? io::Options::RemoteMode::kNative
+                         : io::Options::RemoteMode::kThread;
+  return opts;
 }
 
 // Engine initialization, including creating the OID, log, and checkpoint
@@ -51,6 +67,11 @@ Engine::Engine() {
   config::sanity_check();
   ALWAYS_ASSERT(config::log_dir.size());
   ALWAYS_ASSERT(!oidmgr);
+  io::initialize(MakeIOOptions());
+  std::cerr << "Storage backend: " << io::backend()->name()
+            << (config::enable_s3 && config::buffer_hit_rate ? " + local cache"
+                                                             : "")
+            << std::endl;
   sm_oid_mgr::create();
   ALWAYS_ASSERT(oidmgr);
   ermia::dlog::initialize();
@@ -58,7 +79,7 @@ Engine::Engine() {
     Recovery();
   }
   if (ermia::config::enable_chkpt) {
-    CheckpointManager::create(1024*1024, new ThreadLocalUringEngine());
+    CheckpointManager::create(1024*1024);
   }
 }
 
@@ -105,7 +126,7 @@ void Engine::Recovery() {
   std::vector<mfile> files;
   // map logid->[segment id, file idx in files]
   std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> segment_map;
-  getFiles(ermia::config::log_dir, ermia::config::s3_bucket_names[0], files);
+  getFiles(files);
   parse_filenames(files, segment_map);
   if (files.empty()) {
     dlog::current_csn.store(
@@ -126,15 +147,10 @@ void Engine::Recovery() {
     if (logid >= dlog::tlogs.size()) {
       continue;
     }
-    int dfd = -1;
-    if (ermia::config::enable_uring) {
-      DIR *logdir = opendir(ermia::config::log_dir.c_str());
-      ALWAYS_ASSERT(logdir);
-      dfd = dirfd(logdir);
-    }
     for (auto& segid_fileid : segs){
       const char* filename = files[segid_fileid.second].filename.c_str();
-      GetLog(logid)->segments.push_back(new ermia::dlog::segment(dfd, filename, ermia::config::log_direct_io, false));
+      GetLog(logid)->segments.push_back(new ermia::dlog::segment(
+          filename, false, ermia::config::log_buffer_kb * ermia::config::KB));
     }
   }
 

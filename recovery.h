@@ -12,23 +12,17 @@
 #include <regex>
 #include <filesystem>
 
-#include <aws/core/Aws.h>
-#include <aws/s3/S3Client.h>
-#include <aws/s3/model/ListObjectsV2Request.h>
-#include <aws/s3/model/ListObjectsV2Result.h>
-#include <aws/s3/model/GetObjectRequest.h>
-
 #include "tuple.h"
 #include "dbcore/dlog-tx.h"
+#include "io/io.h"
 
 
 namespace fs = std::filesystem;
 
 struct mfile {
   uint64_t id;
-  int fd; // for ssd
+  ermia::io::File* file;
   std::string filename;
-  std::string bucket_name;
   int64_t size;
 
   uint32_t log_id;
@@ -36,39 +30,7 @@ struct mfile {
 };
 
 int32_t read_page_from_file(const mfile& f, size_t page_size, off_t offset, void* pointer) {
-  if (!ermia::config::enable_s3) {
-    ssize_t bytes_read = pread(f.fd, pointer, page_size, offset);
-
-    if (bytes_read == -1) {
-        std::cerr << "Read error: " << std::strerror(errno) 
-                  << " (Offset: " << offset << ")" << std::endl;
-        return -1;
-    } 
-    return bytes_read;
-  } else {
-    Aws::S3::S3ClientConfiguration config;
-    Aws::S3::S3Client s3_client(config);
-
-    Aws::S3::Model::GetObjectRequest request;
-    request.SetBucket(f.bucket_name); 
-    request.SetKey(f.filename);
-
-    long long end_offset = offset + page_size - 1;
-    
-    std::stringstream range_stream;
-    range_stream << "bytes=" << offset << "-" << end_offset;
-    request.SetRange(range_stream.str().c_str());
-    auto outcome = s3_client.GetObject(request);
-    uint64_t bytes_read = 0;
-    if (outcome.IsSuccess()) {
-      const auto& retrieved_object = outcome.GetResultWithOwnership();
-      auto& result_stream = retrieved_object.GetBody();
-
-      result_stream.read((char*)pointer, page_size);
-      bytes_read = result_stream.gcount();
-    }
-    return bytes_read;
-  }
+  return ermia::io::backend()->read(f.file, pointer, page_size, offset);
 }
 
 std::optional<std::pair<uint64_t, uint64_t>> parseTLogFormat(const std::string& str) {
@@ -208,7 +170,10 @@ void parse_log(const mfile& file, char* buff, uint64_t page_size,
   
   uint64_t offset = 0;
   while (offset < file.size){
-    uint64_t bytes = read_page_from_file(file, page_size, offset, buff);
+    int32_t bytes = read_page_from_file(file, page_size, offset, buff);
+    if (bytes <= 0) {
+      break;
+    }
     parse_page(buff, offset, block_callback, rec_callback);
     offset += bytes;
   }
@@ -246,34 +211,15 @@ void parse_filenames(std::vector<mfile>& file_list,
   }
 }
 
-void getFiles(std::string& dir, std::string& bucket, std::vector<mfile>& files) {
-  if (!ermia::config::enable_s3){
-    fs::path dir_path = dir; 
-    assert(fs::exists(dir_path) && fs::is_directory(dir_path));
-    for (const auto& entry : fs::directory_iterator(dir_path)) {
-      if (fs::is_regular_file(entry.status()) && parseTLogFormat(entry.path().filename())) {
-        int64_t size = entry.file_size();
-        int fd = open(entry.path().c_str(), O_RDONLY);
-        files.push_back({files.size(), fd, entry.path().filename(), "", size});
-      }
-    }
-  } else {
-    Aws::S3::S3ClientConfiguration config;
-    Aws::S3::S3Client s3_client(config);
-    Aws::S3::Model::ListObjectsV2Request request;
-    request.SetBucket(bucket);
-    auto outcome = s3_client.ListObjectsV2(request);
-
-    if (outcome.IsSuccess()) {
-      const auto& result = outcome.GetResult();
-      const auto& objects = result.GetContents();
-      for (const auto& object : objects) {
-        std::string key = object.GetKey();
-        if (parseTLogFormat(key)) {
-          files.push_back({files.size(), -1, key, bucket, object.GetSize()});
-        }
+void getFiles(std::vector<mfile>& files) {
+  auto* backend = ermia::io::backend();
+  for (const auto& object : backend->list()) {
+    if (parseTLogFormat(object.name)) {
+      auto* file = backend->open(object.name, ermia::io::OpenOptions{});
+      if (file) {
+        files.push_back({files.size(), file, object.name,
+                         static_cast<int64_t>(object.size)});
       }
     }
   }
-
 }

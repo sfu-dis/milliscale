@@ -36,7 +36,6 @@ bool default_flusher = false;
 uint32_t optimize_dequeue = 1;
 uint64_t ssd_buffer_gb = 0;
 uint64_t buffer_hit_rate = 0;
-bool enable_uring = true;
 std::vector<std::string> s3_bucket_names;
 bool is_general_bucket = false;
 bool dependency_aware = false;

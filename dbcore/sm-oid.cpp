@@ -8,10 +8,6 @@
 #include <string>
 #include <vector>
 
-#include <aws/s3/S3Client.h>
-#include <aws/s3/model/GetObjectRequest.h>
-#include <aws/s3/model/ListObjectsV2Request.h>
-
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -149,94 +145,23 @@ bool parse_checkpoint_name(const std::string &name, uint64_t &id) {
   return true;
 }
 
-std::filesystem::path find_latest_checkpoint_file() {
-  namespace fs = std::filesystem;
-  std::vector<fs::path> roots;
-  roots.emplace_back(fs::current_path());
-  if (!config::log_dir.empty()) {
-    fs::path log_dir(config::log_dir);
-    if (log_dir != roots.front()) roots.emplace_back(log_dir);
-  }
-
-  uint64_t best_id = 0;
-  fs::path best;
-  bool found = false;
-  for (const auto &root : roots) {
-    std::error_code ec;
-    if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) continue;
-    for (const auto &entry : fs::directory_iterator(root, ec)) {
-      if (ec || !entry.is_regular_file(ec)) continue;
-      const auto path = entry.path();
-      uint64_t id = 0;
-      if (!parse_checkpoint_name(path.filename().string(), id)) continue;
-      if (!found || id > best_id) {
-        best_id = id;
-        best = path;
-        found = true;
-      }
-    }
-  }
-  return best;
-}
-
-bool find_latest_s3_checkpoint(std::string &key) {
-  if (config::s3_bucket_names.empty()) return false;
-
-  Aws::S3::S3Client client;
-  Aws::S3::Model::ListObjectsV2Request request;
-  request.SetBucket(config::s3_bucket_names[0]);
-  auto outcome = client.ListObjectsV2(request);
-  if (!outcome.IsSuccess()) {
-    LOG(WARNING) << "[Recovery] failed to list S3 checkpoints: "
-                 << outcome.GetError().GetMessage();
-    return false;
-  }
-
+std::unique_ptr<std::istream> open_latest_checkpoint(std::string &name) {
   uint64_t best_id = 0;
   bool found = false;
-  for (const auto &object : outcome.GetResult().GetContents()) {
+  for (const auto &object : io::backend()->list()) {
     uint64_t id = 0;
-    std::string candidate = object.GetKey();
-    if (!parse_checkpoint_name(candidate, id)) continue;
+    if (!parse_checkpoint_name(object.name, id)) continue;
     if (!found || id > best_id) {
       best_id = id;
-      key = candidate;
+      name = object.name;
       found = true;
     }
   }
-  return found;
-}
+  if (!found) return nullptr;
 
-std::unique_ptr<std::istream> open_latest_checkpoint(std::string &name) {
-  if (!config::enable_s3) {
-    std::filesystem::path path = find_latest_checkpoint_file();
-    if (path.empty()) return nullptr;
-    name = path.string();
-    auto in = std::make_unique<std::ifstream>(path, std::ios::binary);
-    if (!*in) return nullptr;
-    return in;
-  }
-
-  std::string key;
-  if (!find_latest_s3_checkpoint(key)) return nullptr;
-
-  Aws::S3::S3Client client;
-  Aws::S3::Model::GetObjectRequest request;
-  request.SetBucket(config::s3_bucket_names[0]);
-  request.SetKey(key);
-  auto outcome = client.GetObject(request);
-  if (!outcome.IsSuccess()) {
-    LOG(WARNING) << "[Recovery] failed to read S3 checkpoint " << key << ": "
-                 << outcome.GetError().GetMessage();
-    return nullptr;
-  }
-
-  auto body = std::make_unique<std::stringstream>();
-  auto result = outcome.GetResultWithOwnership();
-  *body << result.GetBody().rdbuf();
-  body->seekg(0);
-  name = config::s3_bucket_names[0] + "/" + key;
-  return body;
+  auto in = io::backend()->open_istream(name);
+  LOG_IF(WARNING, !in) << "[Recovery] failed to read checkpoint " << name;
+  return in;
 }
 }  // namespace
 

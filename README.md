@@ -12,14 +12,17 @@ Step 1: Software dependencies
 * libgflags
 * libgoogle-glog
 * liburing
-* AWS SDK
+* libzstd
+* Only for the S3 backend (`-DWITH_S3=ON`): AWS SDK for C++ (s3)
 
 Example for Ubuntu
 ```
-$ sudo apt-get install cmake gcc-10 g++-10 libnuma-dev libgflags-dev libgoogle-glog-dev liburing-dev
+$ sudo apt-get install cmake gcc-10 g++-10 libnuma-dev libgflags-dev libgoogle-glog-dev liburing-dev libzstd-dev
+# S3 backend only (to build the AWS SDK):
+$ sudo apt-get install libcurl4-openssl-dev libssl-dev
 ```
 
-Install AWS SDK: https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html
+Install AWS SDK for C++ (S3 backend only): https://docs.aws.amazon.com/sdk-for-cpp/v1/developer-guide/setup-linux.html
 
 Step 2: Make sure you have enough huge pages
 
@@ -41,9 +44,21 @@ We do not allow building in the source directory:
 ```
 $ mkdir build
 $ cd build
-$ cmake ../ -DCMAKE_BUILD_TYPE=[Debug|Release|RelWithDebInfo]
+$ cmake ../ -DCMAKE_BUILD_TYPE=[Debug|Release|RelWithDebInfo] [-DWITH_S3=ON]
 $ make
 ```
+
+Storage backends live in `io/` behind one interface (`io/io.h`). The local
+(io_uring) backend is always built; cloud backends are opt-in, so their SDKs are
+only needed when enabled:
+
+| CMake option | Backend | Runtime flag |
+|---|---|---|
+| (always) | local files + io_uring | default |
+| `-DWITH_S3=ON` | Amazon S3 | `-enable_s3` |
+
+Running with `-enable_s3` on a binary built without `-DWITH_S3=ON` exits with an
+error asking you to rebuild.
 ## Run
 Required options:
 * -log_data_dir=[path] (path to the directory where the log files will be stored)

@@ -62,7 +62,6 @@ extern bool default_flusher;
 extern uint32_t optimize_dequeue;
 extern uint64_t ssd_buffer_gb;
 extern uint64_t buffer_hit_rate;
-extern bool enable_uring;
 extern std::vector<std::string> s3_bucket_names;
 extern bool is_general_bucket;
 extern bool dependency_aware;

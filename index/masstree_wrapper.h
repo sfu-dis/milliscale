@@ -1,5 +1,7 @@
 #pragma once
 
+#include <map>
+
 #include "index_table.h"
 #include "masstree/masstree_btree.h"
 

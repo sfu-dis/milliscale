@@ -4,8 +4,6 @@ set(DBCORE_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/pcommit.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/serial.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/size-encode.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/task.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/s3-client.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/sm-alloc.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/sm-common.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/sm-config.cpp

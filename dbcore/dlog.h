@@ -13,31 +13,19 @@
 #include <vector>
 
 #include <fcntl.h>
-#include <liburing.h>
 #include <numa.h>
 #include <stdio.h>
 #include <string.h>
+#include <chrono>
+#include <memory>
 #include <shared_mutex>
 
-#include <aws/core/Aws.h>
-#include <aws/core/utils/HashingUtils.h>
-#include <aws/core/utils/logging/LogLevel.h>
-#include <aws/s3/S3Client.h>
-#include <aws/s3/model/CompleteMultipartUploadRequest.h>
-#include <aws/s3/model/CreateMultipartUploadRequest.h>
-#include <aws/s3/model/GetObjectRequest.h>
-#include <aws/s3/model/ListObjectsRequest.h>
-#include <aws/s3/model/PutObjectRequest.h>
-#include <aws/s3/model/UploadPartRequest.h>
-
-#include <boost/context/continuation.hpp>
-#include <curl/curl.h>
 #include <glog/logging.h>
 
+#include "../io/io.h"
 #include "../util/spinlock.h"
 #include "dlog-defs.h"
 #include "pcommit.h"
-#include "task.h"
 
 namespace ermia {
 
@@ -71,24 +59,10 @@ void uninitialize();
 
 #define SEGMENT_FILE_NAME_BUFSZ sizeof("tlog-01234567-01234567")
 
-struct s3_meta_data {
-  Aws::S3::S3Client *client;
-  std::string *bucket_name;
-
-  // lazy init
-  CURLM *multi_handle = nullptr;
-
-  char *buff;
-  char *key;
-  uint64_t size;
-  uint64_t offset;
-  bool should_yield;
-};
-
 // A segment of the log, i.e., a file
 struct segment {
-  // File descriptor for the underlying file (-1 if using S3 backend)
-  int fd;
+  // The underlying file/object in the storage backend
+  io::File *file;
 
   char name[SEGMENT_FILE_NAME_BUFSZ];
 
@@ -107,7 +81,9 @@ struct segment {
 
   const static uint64_t DIRTY_BIT = 1ULL << 63;
   // ctor and dtor
-  segment(int dfd, const char *segname, bool dio, bool trunc=true);
+  // @create: create a new (empty) segment; otherwise open an existing one.
+  // @chunk_size: size of every flush (see io::OpenOptions::chunk_size).
+  segment(const char *segname, bool create, uint64_t chunk_size);
   ~segment();
 };
 
@@ -115,8 +91,6 @@ struct segment {
 // CC because this is per thread, and it is expected that no more than one
 // transaction will be using the log at the same time.
 struct tls_log {
-  // Directory where the segment files should be created. Ignored under S3.
-  const char *dir;
 
   // Which NUMA node is this log supposed to run on?
   // This affect where the log buffers are allocated.
@@ -167,8 +141,8 @@ struct tls_log {
   // segments[segments.size()-1] is the currently open segment
   std::vector<segment*> segments;
 
-  // io_uring structures
-  struct io_uring ring;
+  // Asynchronous I/O queue for flushing log buffers
+  std::unique_ptr<io::Context> io_ctx;
 
   // Increase when allocate log block, decrease when populate log block
   // Only can flush when holes == 0
@@ -179,11 +153,6 @@ struct tls_log {
 
   // Lock
   std::mutex lock;
-  std::atomic<uint32_t> result_count;
-  // Metadata for S3
-  s3_meta_data write_metadata[3];
-  CoroTask write_coro_task[3];
-  ThreadTask write_thread_task[3];
 
   // ID of this log; can be seen as 'partition ID' -
   // caller/user should make sure this is unique
@@ -228,8 +197,8 @@ struct tls_log {
   ~tls_log() {}
 
   // Initialize/uninitialize this tls-log object
-  void initialize(const char *log_dir, uint32_t log_id, uint32_t node,
-                  uint64_t logbuf_mb, uint64_t max_segment_mb);
+  void initialize(uint32_t log_id, uint32_t node, uint64_t logbuf_mb,
+                  uint64_t max_segment_mb);
   void uninitialize();
 
   inline uint32_t get_id() { return id; }
@@ -266,13 +235,6 @@ struct tls_log {
     first_csns[logbuf_idx] = INVALID_CSN; // first csn set to invalid
     logbuf_offset = sizeof(io_block);
   }
-
-  void issue_read(int fd, char *buf, uint64_t size, uint64_t offset,
-                  void *user_data, const char *segment_name = nullptr);
-
-  bool peek_only(void *user_data, uint32_t read_size, bool from_s3=false);
-
-  void peek_tid(int &tid, int &ret_val);
 
   uint64_t align_up_flush_size(uint64_t size);
 
@@ -341,6 +303,13 @@ struct tls_log {
 };
 
 extern std::vector<tls_log *> tlogs;
+
+// Asynchronously read part of a log segment on the calling thread's I/O queue.
+// @user_data points to an int tag; peek_read() returns true once a read issued
+// with the same tag completed with exactly @read_size bytes.
+void issue_read(segment *seg, char *buf, uint64_t size, uint64_t offset,
+                void *user_data);
+bool peek_read(void *user_data, uint32_t read_size);
 
 } // namespace dlog
 

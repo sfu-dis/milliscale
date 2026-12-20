@@ -230,9 +230,6 @@ void bench_main(int argc, char **argv,
   ermia::config::optimize_dequeue = FLAGS_optimize_dequeue;
   ermia::config::ssd_buffer_gb = FLAGS_ssd_buffer_gb;
   ermia::config::buffer_hit_rate = FLAGS_buffer_hit_rate;
-  ermia::config::enable_uring =
-      (!ermia::config::enable_s3 && !ermia::config::null_log_device) ||
-      (ermia::config::enable_s3 && ermia::config::buffer_hit_rate > 0);
   ermia::config::is_general_bucket = FLAGS_is_general_bucket;
   ermia::config::dependency_aware = FLAGS_dependency_aware;
 

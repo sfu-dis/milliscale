@@ -34,9 +34,6 @@ add_definitions(-DBTREE_PAGE_SIZE=256)
 
 add_definitions(-DGLOG_USE_GLOG_EXPORT)
 
-find_package(AWSSDK REQUIRED CONFIG COMPONENTS s3)
-find_package(Boost REQUIRED CONFIG COMPONENTS context)
-
 set(MASSTREE_CONFIG "--enable-max-key-len=1024 --with-malloc=malloc")
 
 if(${CMAKE_BUILD_TYPE} STREQUAL "Debug")
@@ -60,6 +57,7 @@ add_subdirectory(benchmarks/ycsb)
 add_subdirectory(benchmarks/tpcc)
 add_subdirectory(dbcore)
 add_subdirectory(index)
+add_subdirectory(io)
 add_subdirectory(util)
 
 set_property(GLOBAL APPEND PROPERTY ALL_SRC
@@ -82,6 +80,7 @@ add_library(thread_pool SHARED ${THREAD_POOL_SRC})
 
 # SI
 add_library(milliscale_si SHARED ${LIB_SRC})
+target_link_libraries(milliscale_si PUBLIC milliscale_io zstd)
 set_target_properties(milliscale_si PROPERTIES COMPILE_FLAGS "")
 
 # Thread pool library with SSN enabled

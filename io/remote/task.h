@@ -8,7 +8,6 @@
 #include <sched.h>
 #include <pthread.h>
 #include <condition_variable>
-#include <boost/context/continuation.hpp>
 
 enum class TaskState { Ready, Running, Finished };
 
@@ -30,29 +29,4 @@ struct ThreadTask {
 private:
   std::mutex mtx_;
   std::condition_variable cv_;
-};
-
-struct CoroTask {
-
-  static CoroTask *current();
-  
-  CoroTask();
-
-  void init(std::function<void(void *)> func);
-  TaskState start(void *arg);
-  TaskState resume();
-  TaskState check() { return resume(); }
-  bool try_resume(TaskState *state);
-
-  // Called inside the coroutine, resume to the source context
-  void yield();
-
-  void *arg_;
-  std::function<void(void *)> func_;
-  boost::context::continuation source_;
-  boost::context::continuation sink_;
-  TaskState state_;
-  std::mutex ctx_lock_;
-
-  static thread_local CoroTask *current_coro_task_;
 };

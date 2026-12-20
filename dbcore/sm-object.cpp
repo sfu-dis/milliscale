@@ -203,24 +203,17 @@ retry:
       }
     }
     // Now issue the read
-    else if (config::enable_s3) {
-      int fd = ermia::config::buff_hit() ? segment->fd : -1;
-      GetLog()->issue_read(fd, buffer, read_size, offset, (void *)xct->get_user_data(), segment->name);
+    else if (config::enable_s3 || config::iouring_read_log) {
+      dlog::issue_read(segment, buffer, read_size, offset, (void *)xct->get_user_data());
       xct->set_cold(true);
-      while (!log->peek_only((void *)xct->get_user_data(), read_size, fd == -1)) {}
-      xct->set_cold(false);
-    }
-    else if (config::iouring_read_log) {
-      log->issue_read(segment->fd, buffer, read_size, offset, (void *)xct->get_user_data());
-      xct->set_cold(true);
-      if (unlikely(ermia::config::IsLoading())) {
-        while (!log->peek_only((void *)xct->get_user_data(), read_size)) {}
+      if (config::enable_s3 || unlikely(ermia::config::IsLoading())) {
+        while (!dlog::peek_read((void *)xct->get_user_data(), read_size)) {}
       }
       xct->set_cold(false);
     }
     else {
-      size_t m = pread(segment->fd, buffer, read_size, offset);
-      LOG_IF(FATAL, m != read_size) << "Error: read " << m << " out of " << read_size << " bytes of data, record size=" << data_sz;
+      int64_t m = io::backend()->read(segment->file, buffer, read_size, offset);
+      LOG_IF(FATAL, m != static_cast<int64_t>(read_size)) << "Error: read " << m << " out of " << read_size << " bytes of data, record size=" << data_sz;
     }
 
     size_t alloc_sz = sizeof(dbtuple) + sizeof(Object) + data_sz;
@@ -281,22 +274,15 @@ dbtuple* Object::SyncLoadFromStorage(transaction *xct, fat_ptr pdest, Object *ob
 
     xct->set_expected_io_size(read_size);
     // Now issue the read
-    if (config::enable_s3){
-      int fd = ermia::config::buff_hit() ? segment->fd : -1;
-      GetLog()->issue_read(fd, buffer, read_size, offset, (void *)xct->get_user_data(), segment->name);
+    if (config::enable_s3 || config::iouring_read_log) {
+      dlog::issue_read(segment, buffer, read_size, offset, (void *)xct->get_user_data());
       xct->set_cold(true);
-      while (!log->peek_only((void *)xct->get_user_data(), read_size, fd == -1)) {}
+      while (!dlog::peek_read((void *)xct->get_user_data(), read_size)) {}
       xct->set_cold(false);
     }
-    else if (config::iouring_read_log) {
-      log->issue_read(segment->fd, buffer, read_size, offset, (void *)xct->get_user_data());
-      xct->set_cold(true);
-      while (!log->peek_only((void *)xct->get_user_data(), read_size)) {}
-      xct->set_cold(false);
-    } 
     else {
-      size_t m = pread(segment->fd, buffer, read_size, offset);
-      LOG_IF(FATAL, m != read_size) << "Error: read " << m << " out of " << read_size << " bytes of data, record size=" << data_sz;
+      int64_t m = io::backend()->read(segment->file, buffer, read_size, offset);
+      LOG_IF(FATAL, m != static_cast<int64_t>(read_size)) << "Error: read " << m << " out of " << read_size << " bytes of data, record size=" << data_sz;
     }
 
     size_t alloc_sz = sizeof(dbtuple) + sizeof(Object) + data_sz;
