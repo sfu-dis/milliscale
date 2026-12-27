@@ -114,7 +114,10 @@ template<class WorkerType>
 class ycsb_bench_runner : public bench_runner {
  public:
   ycsb_bench_runner(ermia::Engine *db) : bench_runner(db) {
-    ycsb_create_db(db);
+    // On recovery, tables and indexes are rebuilt from the DDL log
+    if (!ermia::config::recovery) {
+      ycsb_create_db(db);
+    }
   }
 
   virtual void prepare(char *) {

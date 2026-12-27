@@ -62,6 +62,7 @@ add_subdirectory(util)
 
 set_property(GLOBAL APPEND PROPERTY ALL_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/engine.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/recovery.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/tuple.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/txn.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/txn-ssn.cc

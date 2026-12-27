@@ -1,225 +1,64 @@
-#include <unistd.h>
-#include <sys/types.h>
-#include <iostream>
-#include <cstring>
-#include <cstdint>
-#include <cerrno>
-#include <fcntl.h>
-#include <unistd.h>
-#include <assert.h>
-#include <functional>
-#include <optional>
-#include <regex>
-#include <filesystem>
+#pragma once
 
-#include "tuple.h"
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "dbcore/dlog-tx.h"
 #include "io/io.h"
 
+namespace ermia {
+namespace recovery {
 
-namespace fs = std::filesystem;
+// An opened log segment, "tlog-<log_id>-<seg_num>" (both 8 hex digits).
+// Owns the I/O handle and closes it on destruction.
+struct LogFile {
+  io::File *file = nullptr;
+  std::string name;
+  uint64_t size = 0;
+  uint32_t log_id = 0;
+  uint32_t seg_num = 0;
 
-struct mfile {
-  uint64_t id;
-  ermia::io::File* file;
-  std::string filename;
-  int64_t size;
-
-  uint32_t log_id;
-  uint32_t seg_num;
+  LogFile() = default;
+  LogFile(io::File *file, std::string name, uint64_t size, uint32_t log_id,
+          uint32_t seg_num);
+  LogFile(LogFile &&other) noexcept;
+  LogFile &operator=(LogFile &&other) noexcept;
+  LogFile(const LogFile &) = delete;
+  LogFile &operator=(const LogFile &) = delete;
+  ~LogFile();
 };
 
-int32_t read_page_from_file(const mfile& f, size_t page_size, off_t offset, void* pointer) {
-  return ermia::io::backend()->read(f.file, pointer, page_size, offset);
-}
+// Called once per log record, with the block that contains it and the
+// record's file offset (used to build the record's LSN).
+using RecordFn = std::function<void(const dlog::log_block &block,
+                                    const dlog::log_record &rec,
+                                    uint64_t offset)>;
 
-std::optional<std::pair<uint64_t, uint64_t>> parseTLogFormat(const std::string& str) {
-  std::regex pattern("^tlog-([0-9a-fA-F]{8})-([0-9a-fA-F]{8})$");
-  std::smatch matches;
+// Opens every log segment in the storage backend. The index of a file in the
+// returned vector is its id in GroupBySegment's result.
+std::vector<LogFile> DiscoverLogFiles();
 
-  if (std::regex_match(str, matches, pattern)) {
-    uint64_t val1 = std::stoull(matches[1].str(), nullptr, 16);
-    uint64_t val2 = std::stoull(matches[2].str(), nullptr, 16);
-    return std::pair<uint64_t, uint64_t>{val1, val2};
-  }
+// log_id -> [(seg_num, file index)], sorted by seg_num.
+std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> GroupBySegment(
+    const std::vector<LogFile> &files);
 
-  return std::nullopt;
-}
+// Reads up to page_size bytes at offset. Returns bytes read, <= 0 on EOF/error.
+int64_t ReadPage(const LogFile &file, char *buf, uint64_t page_size,
+                 uint64_t offset);
 
-void* parse_log_block_records(const void* block_ptr, uint64_t offset, std::function<void(ermia::dlog::log_record*, uint64_t)> callback) {
-    const auto* lb = static_cast<const ermia::dlog::log_block*>(block_ptr);
+// Visits the records of one page read at page_offset, skipping blocks whose
+// CSN is below min_csn (0 visits everything).
+void ForEachRecordInPage(const char *page, uint64_t page_offset,
+                         uint64_t min_csn, const RecordFn &fn);
 
-    uint32_t current_offset = 0;
-    int record_count = 0;
-    while (current_offset + sizeof(ermia::dlog::log_record) <= lb->payload_size) {
-        
-        auto* rec = (ermia::dlog::log_record*)(lb->payload + current_offset);
-        // const auto* tuple = reinterpret_cast<const ermia::dbtuple*>(rec->data);
-        callback(rec, offset + sizeof(ermia::dlog::log_record) + current_offset);
+// Visits the records of a whole file, skipping blocks whose CSN is below
+// min_csn; starts from the last page whose first CSN is <= min_csn.
+void ForEachRecord(const LogFile &file, char *buf, uint64_t page_size,
+                   uint64_t min_csn, const RecordFn &fn);
 
-        // std::cout << "  Record #" << ++record_count << ":" << std::endl;
-        // std::cout << "    Type: " << static_cast<int>(rec->type) 
-        //           << " (Size: " << rec->size << ", FID: " << rec->fid 
-        //           << ", OID: " << rec->oid << ", CSN: " << rec->csn << ")" << std::endl;
-
-        // // Check if record size exceed payload size
-        // assert (current_offset + rec->size <= lb->payload_size);
-
-        // // Read tuple
-        // if (current_offset + sizeof(log_record) + sizeof(dbtuple) <= lb->payload_size) {
-        //     const auto* tuple = reinterpret_cast<const dbtuple*>(rec->data);
-        //     // std::cout << "    Tuple Size: " << tuple->size << std::endl;
-        //     // std::cout << "    current offset: " << current_offset << std::endl;
-        // }
-
-        uint32_t step = ermia::align_up(rec->size + sizeof(ermia::dlog::log_record));
-        current_offset += step;
-
-        if (current_offset >= lb->payload_size) {
-            break;
-        }
-    }
-    
-    return (void*) (lb->payload + lb->capacity);
-}
-
-void parse_page(char* buff, uint64_t offset,
-  std::function<void(ermia::dlog::log_block*)> block_callback=[](ermia::dlog::log_block*){}, 
-  std::function<void(ermia::dlog::log_record*, uint64_t)> rec_callback=[](ermia::dlog::log_record*, uint64_t){}) {
-
-  uint64_t block_num = *(uint64_t*) buff;
-  char* next_lb = buff + sizeof(uint64_t);
-
-  while (block_num) {
-    block_callback((ermia::dlog::log_block*) next_lb);
-    next_lb = static_cast<char*>(parse_log_block_records(next_lb, offset + (uint64_t)(next_lb - buff), rec_callback));
-    block_num --;
-  }
-}
-
-uint64_t page_first_csn(char* buff) {
-  uint64_t block_num = *(uint64_t*) buff;
-  if (!block_num) {
-    return 0;
-  }
-
-  auto* lb = (ermia::dlog::log_block*) (buff + sizeof(uint64_t));
-  return lb->csn;
-}
-
-uint64_t find_first_replay_page(const mfile& file, char* buff, uint64_t page_size,
-                                uint64_t target_csn) {
-  if (target_csn <= 1) {
-    return 0;
-  }
-
-  uint64_t npages = (file.size + page_size - 1) / page_size;
-  uint64_t lo = 0;
-  uint64_t hi = npages;
-  uint64_t candidate = 0;
-
-  while (lo < hi) {
-    uint64_t mid = lo + ((hi - lo) / 2);
-    uint64_t offset = mid * page_size;
-    int32_t bytes = read_page_from_file(file, page_size, offset, buff);
-    if (bytes <= 0) {
-      hi = mid;
-      continue;
-    }
-
-    uint64_t first_csn = page_first_csn(buff);
-    if (first_csn && first_csn <= target_csn) {
-      candidate = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-
-  uint64_t replay_offset = candidate * page_size;
-  return replay_offset < static_cast<uint64_t>(file.size)
-             ? replay_offset
-             : static_cast<uint64_t>(file.size);
-}
-
-void parse_page_from_csn(char* buff, uint64_t offset, uint64_t target_csn,
-  std::function<void(ermia::dlog::log_block*)> block_callback=[](ermia::dlog::log_block*){},
-  std::function<void(ermia::dlog::log_record*, uint64_t)> rec_callback=[](ermia::dlog::log_record*, uint64_t){}) {
-
-  uint64_t block_num = *(uint64_t*) buff;
-  char* next_lb = buff + sizeof(uint64_t);
-
-  while (block_num) {
-    auto* lb = (ermia::dlog::log_block*) next_lb;
-    char* cur_lb = next_lb;
-    next_lb = lb->payload + lb->capacity;
-    block_num --;
-
-    if (lb->csn < target_csn) {
-      continue;
-    }
-
-    block_callback(lb);
-    parse_log_block_records(cur_lb, offset + (uint64_t)(cur_lb - buff), rec_callback);
-  }
-}
-
-void parse_log(const mfile& file, char* buff, uint64_t page_size,
-  std::function<void(ermia::dlog::log_block*)> block_callback=[](ermia::dlog::log_block*){}, 
-  std::function<void(ermia::dlog::log_record*, uint64_t)> rec_callback=[](ermia::dlog::log_record*, uint64_t){}) {
-  
-  uint64_t offset = 0;
-  while (offset < file.size){
-    int32_t bytes = read_page_from_file(file, page_size, offset, buff);
-    if (bytes <= 0) {
-      break;
-    }
-    parse_page(buff, offset, block_callback, rec_callback);
-    offset += bytes;
-  }
-}
-
-void parse_log_from_csn(const mfile& file, char* buff, uint64_t page_size,
-  uint64_t target_csn,
-  std::function<void(ermia::dlog::log_block*)> block_callback=[](ermia::dlog::log_block*){},
-  std::function<void(ermia::dlog::log_record*, uint64_t)> rec_callback=[](ermia::dlog::log_record*, uint64_t){}) {
-
-  uint64_t offset = find_first_replay_page(file, buff, page_size, target_csn);
-  while (offset < static_cast<uint64_t>(file.size)) {
-    int32_t bytes = read_page_from_file(file, page_size, offset, buff);
-    if (bytes <= 0) {
-      break;
-    }
-    parse_page_from_csn(buff, offset, target_csn, block_callback, rec_callback);
-    offset += bytes;
-  }
-}
-
-
-void parse_filenames(std::vector<mfile>& file_list, 
-    std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>>& out_map) {
-  for (auto& f: file_list) {
-    auto result = parseTLogFormat(f.filename);
-    if (result) {
-      f.log_id = result->first;
-      f.seg_num = result->second;
-      out_map[result->first].push_back({result->second, f.id});
-    }
-  }
-  for (auto& kv: out_map) {
-    std::sort(kv.second.begin(), kv.second.end());
-  }
-}
-
-void getFiles(std::vector<mfile>& files) {
-  auto* backend = ermia::io::backend();
-  for (const auto& object : backend->list()) {
-    if (parseTLogFormat(object.name)) {
-      auto* file = backend->open(object.name, ermia::io::OpenOptions{});
-      if (file) {
-        files.push_back({files.size(), file, object.name,
-                         static_cast<int64_t>(object.size)});
-      }
-    }
-  }
-}
+}  // namespace recovery
+}  // namespace ermia

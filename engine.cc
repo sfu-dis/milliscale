@@ -123,11 +123,9 @@ void Engine::Recovery() {
     replay_start_csn = dlog::current_csn.load(std::memory_order_relaxed);
   }
 
-  std::vector<mfile> files;
+  std::vector<recovery::LogFile> files = recovery::DiscoverLogFiles();
   // map logid->[segment id, file idx in files]
-  std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> segment_map;
-  getFiles(files);
-  parse_filenames(files, segment_map);
+  auto segment_map = recovery::GroupBySegment(files);
   if (files.empty()) {
     dlog::current_csn.store(
         std::max<uint64_t>(dlog::current_csn.load(std::memory_order_relaxed), 1),
@@ -148,7 +146,7 @@ void Engine::Recovery() {
       continue;
     }
     for (auto& segid_fileid : segs){
-      const char* filename = files[segid_fileid.second].filename.c_str();
+      const char* filename = files[segid_fileid.second].name.c_str();
       GetLog(logid)->segments.push_back(new ermia::dlog::segment(
           filename, false, ermia::config::log_buffer_kb * ermia::config::KB));
     }
@@ -166,22 +164,21 @@ void Engine::Recovery() {
     }
 
     auto& last_seg = segs[segs.size() - 1];
-    mfile& f = files[last_seg.second];
-    if (f.size <= 0) {
+    const recovery::LogFile& f = files[last_seg.second];
+    if (f.size == 0) {
       continue;
     }
 
-    uint64_t offset =
-        ((static_cast<uint64_t>(f.size) - 1) / IO_SIZE) * IO_SIZE;
+    uint64_t offset = ((f.size - 1) / IO_SIZE) * IO_SIZE;
     std::memset(buff, 0, IO_SIZE);
-    int32_t bytes = read_page_from_file(f, IO_SIZE, offset, buff);
-    if (bytes <= 0) {
+    if (recovery::ReadPage(f, buff, IO_SIZE, offset) <= 0) {
       continue;
     }
-    parse_page(buff, offset, [](ermia::dlog::log_block*) {},
-               [&](ermia::dlog::log_record* rec, uint64_t) {
-                 last_io_block_csns.push_back(rec->csn);
-               });
+    recovery::ForEachRecordInPage(
+        buff, offset, 0,
+        [&](const dlog::log_block&, const dlog::log_record& rec, uint64_t) {
+          last_io_block_csns.push_back(rec.csn);
+        });
   }
 
   uint64_t upto_csn = 0;
@@ -200,26 +197,24 @@ void Engine::Recovery() {
       bool found_start = false;
       for (auto seg_it = segs.rbegin();
            seg_it != segs.rend() && !found_start; ++seg_it) {
-        mfile& f = files[seg_it->second];
-        if (f.size <= 0) {
+        const recovery::LogFile& f = files[seg_it->second];
+        if (f.size == 0) {
           continue;
         }
 
-        uint64_t page_count =
-            (static_cast<uint64_t>(f.size) + IO_SIZE - 1) / IO_SIZE;
+        uint64_t page_count = (f.size + IO_SIZE - 1) / IO_SIZE;
         for (uint64_t page = page_count; page > 0; --page) {
           uint64_t offset = (page - 1) * IO_SIZE;
           std::memset(buff, 0, IO_SIZE);
-          int32_t bytes = read_page_from_file(f, IO_SIZE, offset, buff);
-          if (bytes <= 0) {
+          if (recovery::ReadPage(f, buff, IO_SIZE, offset) <= 0) {
             continue;
           }
 
           std::vector<uint64_t> page_csns;
-          parse_page(buff, offset, [](ermia::dlog::log_block*) {},
-                     [&](ermia::dlog::log_record* rec, uint64_t) {
-                       page_csns.push_back(rec->csn);
-                     });
+          recovery::ForEachRecordInPage(
+              buff, offset, 0,
+              [&](const dlog::log_block&, const dlog::log_record& rec,
+                  uint64_t) { page_csns.push_back(rec.csn); });
           for (auto csn_it = page_csns.rbegin(); csn_it != page_csns.rend();
                ++csn_it) {
             recovery_csns.push_back(*csn_it);
@@ -266,23 +261,19 @@ void Engine::Recovery() {
       if (file_idx >= files.size()) {
         break;
       }
-      auto& file = files[file_idx];
-      uint64_t dep_csn;
-      parse_log_from_csn(file, io_buff, IO_SIZE, replay_start_csn,
-      [&](ermia::dlog::log_block* lb) {
-        dep_csn = lb->max_dep_csn;
-      }, 
-      [&](ermia::dlog::log_record* rec, uint64_t offset){
-        FID f = rec->fid;
-        OID o = rec->oid;
-        uint64_t csn = rec->csn;
-        const auto* tuple = reinterpret_cast<const ermia::dbtuple*>(rec->data);
+      const recovery::LogFile& file = files[file_idx];
+      recovery::ForEachRecord(file, io_buff, IO_SIZE, replay_start_csn,
+      [&](const dlog::log_block& lb, const dlog::log_record& rec, uint64_t offset) {
+        FID f = rec.fid;
+        OID o = rec.oid;
+        uint64_t csn = rec.csn;
+        const auto* tuple = reinterpret_cast<const ermia::dbtuple*>(rec.data);
         uint32_t payload_size = tuple->size;
         char* data = (char*) &tuple->value_start;
 
-        if (dep_csn <= upto_csn) {
+        if (lb.max_dep_csn <= upto_csn) {
           max_recovery_csn[id] = std::max(csn, max_recovery_csn[id]);
-          if (rec->type == ermia::dlog::log_record::INSERT_KEY) {
+          if (rec.type == ermia::dlog::log_record::INSERT_KEY) {
             // insert to index
             varstr v(data, payload_size);
             UnorderedIndex *idx = index_fid_map[f];
