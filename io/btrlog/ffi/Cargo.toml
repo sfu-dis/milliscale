@@ -1,0 +1,17 @@
+[package]
+name    = "btrlog-ffi"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name       = "btrlog_ffi"
+crate-type = ["staticlib"]
+
+[dependencies]
+v2   = { path = "../../../third-party/btrlog" }
+uuid = { version = "1.16.0", features = ["std", "v4"] }
+log  = "0.4"
+
+[profile.release]
+debug = 1
+panic = "unwind"

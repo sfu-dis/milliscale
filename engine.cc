@@ -46,6 +46,15 @@ dlog::tls_log *GetLog() {
 static io::Options MakeIOOptions() {
   io::Options opts;
   opts.local_dir = config::log_dir;
+  if (config::enable_btrlog) {
+    opts.kind = io::Options::Kind::kBtrlog;
+    opts.btrlog_servers = config::btrlog_servers;
+    opts.btrlog_self_ip = config::btrlog_self_ip;
+    opts.btrlog_port = config::btrlog_port;
+    opts.btrlog_journals = config::btrlog_journals;
+    opts.btrlog_threads = config::btrlog_threads;
+    return opts;
+  }
   if (!config::enable_s3) {
     opts.kind = io::Options::Kind::kLocal;
     opts.null_log = config::null_log_device;

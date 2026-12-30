@@ -125,7 +125,7 @@ class Backend {
 };
 
 struct Options {
-  enum class Kind { kLocal, kS3 };
+  enum class Kind { kLocal, kS3, kBtrlog };
   Kind kind = Kind::kLocal;
 
   // Local storage directory. Also hosts the local cache tier of a remote
@@ -148,6 +148,13 @@ struct Options {
     kNative,  // use the store SDK's own async API for log writes
   };
   RemoteMode remote_mode = RemoteMode::kThread;
+
+  // ---- BtrLog settings (write-only backend) ----
+  std::vector<std::string> btrlog_servers;  // logger IPs
+  std::string btrlog_self_ip;               // this node's IP in the cluster
+  uint16_t btrlog_port = 0;                 // 0 = btrlog default (3000)
+  uint32_t btrlog_journals = 0;             // journals per stream; 0 = default
+  uint32_t btrlog_threads = 0;              // client threads; 0 = default (4)
 };
 
 // Create the process-wide backend. Must be called once before backend().

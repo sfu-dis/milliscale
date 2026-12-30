@@ -1,0 +1,90 @@
+diff --git a/src/io/uring.rs b/src/io/uring.rs
+index 8e7d8f9..073127a 100644
+--- a/src/io/uring.rs
++++ b/src/io/uring.rs
+@@ -361,13 +361,13 @@ impl UringContext {
+         let mut builder = IoUring::builder();
+ 
+         // we're always single issuer
+-        builder.setup_single_issuer();
++        // builder.setup_single_issuer(); // needs Linux >= 6.0
+         // might have more CQ than SQ entries
+         if cfg.cq_entries >= cfg.sq_entries {
+             builder.setup_cqsize(cfg.cq_entries);
+         }
+         // submit all requests, even if one errors
+-        builder.setup_submit_all();
++        // builder.setup_submit_all(); // needs Linux >= 5.18
+ 
+         // set poll mode
+         match cfg.poll_mode {
+@@ -1328,13 +1328,27 @@ impl ThreadUring {
+         }
+     }
+ 
+-    pub fn send(&self, sock: impl AsRawFd, to: (*const libc::sockaddr, usize), buf: IoBuf) -> PendingBufferOp {
++    /// Send `buf` to `to`. Uses IORING_OP_SENDMSG (Linux >= 5.3) instead of
++    /// IORING_OP_SEND + dest_addr (Linux >= 6.0). `iov` and `msg` are caller-owned
++    /// scratch space that must stay alive until the op is submitted.
++    pub fn send(
++        &self,
++        sock: impl AsRawFd,
++        to: (*const libc::sockaddr, usize),
++        buf: IoBuf,
++        iov: &mut libc::iovec,
++        msg: &mut libc::msghdr,
++    ) -> PendingBufferOp {
+         let fd = sock.as_raw_fd();
+-        self.generic_buffer_op(RequestTracingType::Send, buf, |_op_id, buf| {
+-            opcode::Send::new(types::Fd(fd), buf.ptr(), buf.used_bytes() as u32)
+-                .dest_addr(to.0 as *const libc::sockaddr)
+-                .dest_addr_len(to.1 as u32)
+-                .build()
++        *iov = libc::iovec { iov_base: buf.ptr() as *mut libc::c_void, iov_len: buf.used_bytes() };
++        *msg = unsafe { std::mem::zeroed() };
++        msg.msg_name = to.0 as *mut libc::c_void;
++        msg.msg_namelen = to.1 as u32;
++        msg.msg_iov = iov as *mut libc::iovec;
++        msg.msg_iovlen = 1;
++        let msg_ptr = msg as *const libc::msghdr;
++        self.generic_buffer_op(RequestTracingType::Send, buf, |_op_id, _buf| {
++            opcode::SendMsg::new(types::Fd(fd), msg_ptr).build()
+         })
+     }
+ 
+@@ -1351,7 +1365,7 @@ impl ThreadUring {
+                     sin_zero: [0u8; 8],
+                 };
+                 let to_raw = (&to as *const libc::sockaddr_in as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>());
+-                self.send(sock, to_raw, buf).await
++                { let mut iov: libc::iovec = unsafe { std::mem::zeroed() }; let mut msg: libc::msghdr = unsafe { std::mem::zeroed() }; self.send(sock, to_raw, buf, &mut iov, &mut msg).await }
+             }
+             SocketAddr::V6(v6) => {
+                 const FLOWINFO: u32 = 4269;
+@@ -1366,7 +1380,7 @@ impl ThreadUring {
+                 };
+                 let to_raw =
+                     (&to as *const libc::sockaddr_in6 as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in6>());
+-                self.send(sock, to_raw, buf).await
++                { let mut iov: libc::iovec = unsafe { std::mem::zeroed() }; let mut msg: libc::msghdr = unsafe { std::mem::zeroed() }; self.send(sock, to_raw, buf, &mut iov, &mut msg).await }
+             }
+         }
+     }
+@@ -1384,7 +1398,7 @@ impl ThreadUring {
+                     sin_zero: [0u8; 8],
+                 };
+                 let to_raw = (&to as *const libc::sockaddr_in as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>());
+-                self.send(sock, to_raw, buf).fire_and_forget().await;
++                { let mut iov: libc::iovec = unsafe { std::mem::zeroed() }; let mut msg: libc::msghdr = unsafe { std::mem::zeroed() }; self.send(sock, to_raw, buf, &mut iov, &mut msg).fire_and_forget().await };
+             }
+             SocketAddr::V6(v6) => {
+                 const FLOWINFO: u32 = 4269;
+@@ -1399,7 +1413,7 @@ impl ThreadUring {
+                 };
+                 let to_raw =
+                     (&to as *const libc::sockaddr_in6 as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in6>());
+-                self.send(sock, to_raw, buf).fire_and_forget().await;
++                { let mut iov: libc::iovec = unsafe { std::mem::zeroed() }; let mut msg: libc::msghdr = unsafe { std::mem::zeroed() }; self.send(sock, to_raw, buf, &mut iov, &mut msg).fire_and_forget().await };
+             }
+         }
+     }

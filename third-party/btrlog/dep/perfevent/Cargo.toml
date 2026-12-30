@@ -1,0 +1,19 @@
+[package]
+name = "perf-event-block"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Easy linux perf_event counters for a block of code"
+keywords = ["perf_event", "performance", "linux", "perf"]
+homepage = "https://github.com/maxi-k/perfevent-rs"
+repository = "https://github.com/maxi-k/perfevent-rs"
+exclude = ["default.nix"]
+
+
+# TODO figure out how to wrap perfcnt cross-platform without
+# breaking our public API (which can use event types etc.).
+# Probably need to fork it somehow anyway...
+#
+# [target.'cfg(unix)'.dependencies]
+[dependencies]
+perfcnt = { version = "0.7.3-mod", git = "https://github.com/maxi-k/rust-perfcnt-less-deps", rev = "990464c", features = [] }

@@ -25,5 +25,9 @@ std::unique_ptr<Backend> make_mirror_backend(std::unique_ptr<Backend> primary,
 std::unique_ptr<Backend> make_s3_backend(const Options &opts);
 #endif
 
+#ifdef MILLISCALE_WITH_BTRLOG
+std::unique_ptr<Backend> make_btrlog_backend(const Options &opts);
+#endif
+
 }  // namespace io
 }  // namespace ermia

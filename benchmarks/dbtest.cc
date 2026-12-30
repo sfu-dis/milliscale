@@ -98,6 +98,19 @@ DEFINE_string(s3_bucket_names, "[sfu-hello-world--use1-az6--x-s3]",
 DEFINE_bool(
     is_general_bucket, false,
     "Whether the bucket is general bucket, if not then it is directory bucket");
+DEFINE_bool(enable_btrlog, false,
+            "Write the log to a BtrLog cluster (write-only: no recovery or "
+            "cold reads). Needs a build with -DWITH_BTRLOG=ON.");
+DEFINE_string(btrlog_servers, "127.0.0.1,127.0.1.1,127.0.2.1",
+              "Comma-separated IPs of the BtrLog loggers");
+DEFINE_string(btrlog_self_ip, "127.0.3.1",
+              "This node's IP in the BtrLog cluster");
+DEFINE_uint32(btrlog_port, 0, "BtrLog server port (0 = 3000)");
+DEFINE_uint32(btrlog_journals, 0,
+              "BtrLog journals per log stream (0 = btrlog default, 8)");
+DEFINE_uint32(btrlog_threads, 0,
+              "BtrLog client threads; log streams are spread over them "
+              "(0 = default, 4)");
 // Example: in the queue
 // 10, 11 (upto_csn), 13 (local), 14 (local), 15 (local), 16 (remote), 17 (local)
 // then I can commit 10-15, because from 11 to 
@@ -244,6 +257,26 @@ void bench_main(int argc, char **argv,
   if (FLAGS_enable_s3) {
     ermia::config::max_appends = FLAGS_is_general_bucket ? 1 : 10000;
   }
+
+  ermia::config::enable_btrlog = FLAGS_enable_btrlog;
+  ermia::config::btrlog_self_ip = FLAGS_btrlog_self_ip;
+  ermia::config::btrlog_port = FLAGS_btrlog_port;
+  ermia::config::btrlog_journals = FLAGS_btrlog_journals;
+  ermia::config::btrlog_threads = FLAGS_btrlog_threads;
+  {
+    std::stringstream ss(FLAGS_btrlog_servers);
+    std::string ip;
+    while (std::getline(ss, ip, ',')) {
+      ip.erase(remove_if(ip.begin(), ip.end(), ::isspace), ip.end());
+      if (!ip.empty()) {
+        ermia::config::btrlog_servers.push_back(ip);
+      }
+    }
+  }
+  LOG_IF(FATAL, FLAGS_enable_btrlog && FLAGS_enable_s3)
+      << "-enable_btrlog and -enable_s3 are mutually exclusive";
+  LOG_IF(FATAL, FLAGS_enable_btrlog && FLAGS_recovery)
+      << "The btrlog backend is write-only and cannot recover";
   ermia::config::sync_io = FLAGS_sync_io;
   ermia::config::truncate_at_bench_start = FLAGS_truncate_at_bench_start;
 
@@ -348,6 +381,13 @@ void bench_main(int argc, char **argv,
   }
   std::cerr << "  s3-is-general-bucket    : "
             << ermia::config::is_general_bucket << std::endl;
+  std::cerr << "  enable-btrlog     : " << ermia::config::enable_btrlog
+            << std::endl;
+  if (ermia::config::enable_btrlog) {
+    std::cerr << "  btrlog-servers    : " << FLAGS_btrlog_servers << std::endl;
+    std::cerr << "  btrlog-self-ip    : " << FLAGS_btrlog_self_ip << std::endl;
+    std::cerr << "  btrlog-threads    : " << FLAGS_btrlog_threads << std::endl;
+  }
   std::cerr << "  Dependency Aware  : " << ermia::config::dependency_aware << std::endl;
   std::cerr << "  Sync IO  : " << ermia::config::sync_io << std::endl;
   std::cerr << "  num-threads       : " << ermia::config::threads << std::endl;

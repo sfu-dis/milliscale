@@ -14,6 +14,7 @@ Step 1: Software dependencies
 * liburing
 * libzstd
 * Only for the S3 backend (`-DWITH_S3=ON`): AWS SDK for C++ (s3)
+* Only for the BtrLog backend (`-DWITH_BTRLOG=ON`): a Rust nightly toolchain (https://rustup.rs; the pinned nightly is installed automatically). BtrLog itself is vendored in `third-party/btrlog`, its C API in `io/btrlog/ffi`.
 
 Example for Ubuntu
 ```
@@ -44,7 +45,7 @@ We do not allow building in the source directory:
 ```
 $ mkdir build
 $ cd build
-$ cmake ../ -DCMAKE_BUILD_TYPE=[Debug|Release|RelWithDebInfo] [-DWITH_S3=ON]
+$ cmake ../ -DCMAKE_BUILD_TYPE=[Debug|Release|RelWithDebInfo] [-DWITH_S3=ON] [-DWITH_BTRLOG=ON]
 $ make
 ```
 
@@ -56,9 +57,28 @@ only needed when enabled:
 |---|---|---|
 | (always) | local files + io_uring | default |
 | `-DWITH_S3=ON` | Amazon S3 | `-enable_s3` |
+| `-DWITH_BTRLOG=ON` | BtrLog cluster (write-only) | `-enable_btrlog` |
 
-Running with `-enable_s3` on a binary built without `-DWITH_S3=ON` exits with an
-error asking you to rebuild.
+Running with a backend flag on a binary built without its CMake option exits
+with an error asking you to rebuild.
+
+BtrLog is write-only: log writes are acknowledged once a majority of loggers
+has them, but nothing can be read back, so `-recovery` and cold records are not
+supported (both exit with an error). Flags: `-btrlog_servers=ip1,ip2,ip3`
+(default `127.0.0.1,127.0.1.1,127.0.2.1`), `-btrlog_self_ip` (default
+`127.0.3.1`), `-btrlog_port` (0 = 3000), `-btrlog_journals` (journals per log
+stream, 0 = 8), `-btrlog_threads` (client threads the log streams are spread
+over, 0 = 4). A local test cluster on loopback (three loggers, this node is
+the fourth member, 127.0.3.1):
+```
+(cd third-party/btrlog && cargo build --release --bin logger)
+cp third-party/btrlog/target/release/logger .
+for n in 0 1 2; do
+  ( export JOURNAL_PLATFORM=local JOURNAL_NODE_ID=$n JOURNAL_CLUSTER_SIZE=4
+    for i in 0 1 2 3; do export JOURNAL_NODE_IP_$i=127.0.$i.1; done
+    exec ./logger ) &
+done
+```
 ## Run
 Required options:
 * -log_data_dir=[path] (path to the directory where the log files will be stored)

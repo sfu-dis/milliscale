@@ -1,0 +1,471 @@
+//! Rust rewrite of the venerable <https://github.com/viktorleis/perfevent>
+//! with some rust-specific niceties and improvements.
+//!
+//! Usage example (using the C++-like RAII API):
+//! ```rust
+//! use perf_event_block::*;
+//! use std::thread::sleep;
+//! use std::time::Duration;
+//!
+//! let params = BenchmarkParameters::default(); // additional output columns
+//! {
+//!   let perf = PerfEventBlock::default_events(/*scale*/1, params, /*print header*/true);
+//!   sleep(Duration::from_millis(10));
+//! } // <- `perf` dropped here, counters stopped, statistics printed
+//! ```
+//!
+//! Lambda-style API:
+//! ```rust
+//! use perf_event_block::*;
+//! PerfEventBlock::default_params(1000, true).measure(|p: &mut PerfEventBlock| {
+//!     let mut res = 1;
+//!     for i in 1..(1000*p.scale()) {
+//!         // std::hint::black_box re-exported for convenience
+//!         p.black_box(res += i);
+//!     }
+//!     p.param("res", res.to_string());
+//! });
+//! ```
+//!
+//! Custom Events:
+//! ```rust
+//! use perf_event_block::*;
+//! PerfEventBlock::new(1000, Events::default().add_all([
+//!     ("tlb-miss", Builder::from_cache_event(CacheId::DTLB, CacheOpId::Read, CacheOpResultId::Miss)),
+//!     ("page-faults", Builder::from_software_event(SoftwareEventType::PageFaults)),
+//! ]), BenchmarkParameters::default(), true).measure(|p| {
+//!     // long computation
+//! });
+//! ```
+//!
+//! Manual Usage:
+//! ```rust
+//! use perf_event_block::*;
+//! let mut perf = PerfEvent::default();
+//! perf.start_counters().expect("error starting counters");
+//! let scale = 1000*1000;
+//! let mut res: u64 = 1;
+//! for i in 1..scale {
+//!     std::hint::black_box(res = res.wrapping_add((i as u64).wrapping_mul(res)));
+//! }
+//! perf.stop_counters().expect("error stopping counters");
+//! perf.print_columns(scale, true);
+//! ```
+
+mod block;
+pub use block::*;
+
+mod timesliced;
+pub use timesliced::*;
+
+mod print;
+pub use print::*;
+
+use std::collections::BTreeMap;
+use std::io;
+use std::time::Instant;
+
+// re-export
+#[cfg(unix)]
+pub use perfcnt::linux::{
+    CacheId, CacheOpId, CacheOpResultId, FileReadFormat, HardwareEventType, PerfCounter, PerfCounterBuilderLinux as Builder,
+    SoftwareEventType,
+};
+pub use perfcnt::AbstractPerfCounter;
+
+////////////////////////////////////////////////////////////////////////////////
+// Linux Event Counters
+
+trait BuilderExt: Sized {
+    fn apply<F: FnOnce(&mut Self)>(mut self, f: F) -> Self {
+        f(&mut self);
+        self
+    }
+}
+impl BuilderExt for Builder {}
+
+pub struct Events(Vec<(&'static str, Builder)>);
+impl Default for Events {
+    fn default() -> Self {
+        Self(vec![
+            ("cycles", Builder::from_hardware_event(HardwareEventType::CPUCycles)),
+            (
+                "kcycles",
+                Builder::from_hardware_event(HardwareEventType::CPUCycles).apply(|b| {
+                    b.exclude_user();
+                }),
+            ),
+            ("instructions", Builder::from_hardware_event(HardwareEventType::Instructions)),
+            ("L1-misses", Builder::from_cache_event(CacheId::L1D, CacheOpId::Read, CacheOpResultId::Miss)),
+            ("LLC-misses", Builder::from_hardware_event(HardwareEventType::CacheMisses)),
+            ("branch-misses", Builder::from_hardware_event(HardwareEventType::BranchMisses)),
+            ("task-clock", Builder::from_software_event(SoftwareEventType::TaskClock)),
+        ])
+    }
+}
+
+impl Events {
+    pub fn add(mut self, name: &'static str, ev: Builder) -> Self {
+        self.0.push((name, ev));
+        self
+    }
+
+    pub fn add_all(mut self, evts: impl IntoIterator<Item = (&'static str, Builder)>) -> Self {
+        self.0.extend(evts);
+        self
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, (&'static str, Builder)> {
+        self.0.iter()
+    }
+
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, (&'static str, Builder)> {
+        self.0.iter_mut()
+    }
+
+    pub fn into_iter(self) -> std::vec::IntoIter<(&'static str, Builder)> {
+        self.0.into_iter()
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// PerfEvent
+
+struct CounterState {
+    counter: perfcnt::PerfCounter,
+    start: FileReadFormat,
+    end: FileReadFormat,
+}
+impl CounterState {
+    fn start(&mut self) -> io::Result<()> {
+        self.counter.reset()?;
+        self.counter.start()?;
+        self.start = self.counter.read_fd()?;
+        self.end = Self::copy_read_format(&self.start);
+        Ok(())
+    }
+
+    fn stop(&mut self) -> io::Result<()> {
+        self.end = self.counter.read_fd()?;
+        self.counter.stop()?;
+        Ok(())
+    }
+
+    fn read(&self) -> f64 {
+        let correction = ((self.end.time_enabled - self.start.time_enabled) as f64)
+            / ((self.end.time_running - self.start.time_running) as f64);
+        ((self.end.value - self.start.value) as f64) * correction
+    }
+
+    fn empty_read_format() -> FileReadFormat {
+        FileReadFormat {
+            value: 0,
+            time_enabled: 0,
+            time_running: 0,
+            id: 0,
+        }
+    }
+
+    fn copy_read_format(src: &FileReadFormat) -> FileReadFormat {
+        FileReadFormat {
+            value: src.value,
+            time_enabled: src.time_enabled,
+            time_running: src.time_running,
+            id: src.id,
+        }
+    }
+
+    /// Refresh the `end` snapshot from the kernel without stopping the counter.
+    fn fetch_current(&mut self) -> io::Result<()> {
+        self.end = self.counter.read_fd()?;
+        Ok(())
+    }
+
+    /// Move the `start` snapshot to the previously fetched `end` snapshot.
+    fn advance_start_to_end(&mut self) {
+        self.start = Self::copy_read_format(&self.end);
+    }
+}
+impl From<PerfCounter> for CounterState {
+    fn from(counter: PerfCounter) -> Self {
+        CounterState {
+            counter,
+            start: Self::empty_read_format(),
+            end: Self::empty_read_format(),
+        }
+    }
+}
+
+/// Low-level counter group.
+pub struct PerfEvent {
+    ctrs: Vec<CounterState>, // in the same order as `names`
+    pub(crate) names: Vec<String>,
+    t_start: Instant,
+    t_stop: Instant,
+}
+
+impl Default for PerfEvent {
+    /// Construct with the default counter set.
+    fn default() -> Self {
+        Self::new_or_empty(Events::default())
+    }
+}
+
+impl PerfEvent {
+    /// Construct with the given events; panic if opening any counter fails
+    pub fn new(mut events: Events) -> Self {
+        Self::try_new(&mut events).expect("Error creating PerfEvent instance")
+    }
+
+    /// Construct with the given events; print an error if opening any counter fails, but continue
+    pub fn new_or_empty(mut events: Events) -> Self {
+        match Self::try_new(&mut events) {
+            Ok(ok) => ok,
+            Err(err) => {
+                eprintln!("error opening counter cycles: {}", err);
+                Self {
+                    ctrs: Vec::new(),
+                    names: Vec::new(),
+                    t_start: Instant::now(),
+                    t_stop: Instant::now(),
+                }
+            }
+        }
+    }
+
+    /// Try to construct with the given events, fail if opening a counter fails
+    pub fn try_new(events: &mut Events) -> io::Result<Self> {
+        let mut ctrs = Vec::with_capacity(events.len());
+        let mut names = Vec::with_capacity(events.len());
+
+        for (name, builder) in events.iter_mut() {
+            let c = Self::finalize_builder(builder)?;
+            ctrs.push(c);
+            names.push((*name).to_owned());
+        }
+        Ok(Self {
+            ctrs,
+            names,
+            t_start: Instant::now(),
+            t_stop: Instant::now(),
+        })
+    }
+
+    /// Register an additional counter *before* calling `stop_counters`.
+    pub fn register_counter<E: Into<Builder>>(&mut self, event: E, name: &str) -> io::Result<()> {
+        self.ctrs.push(Self::finalize_builder(&mut event.into())?);
+        self.names.push(name.to_owned());
+        Ok(())
+    }
+
+    /// Start the registered counters
+    pub fn start_counters(&mut self) -> io::Result<()> {
+        let mut res: Vec<io::Error> = self.ctrs.iter_mut().map(|c| c.start()).filter_map(|c| c.err()).collect();
+        match res.pop() {
+            Some(err) => {
+                self.ctrs.iter_mut().for_each(|c| {
+                    let _ = c.stop();
+                });
+                Err(err)
+            }
+            None => {
+                self.t_start = Instant::now();
+                Ok(())
+            }
+        }
+    }
+
+    /// Stop the registered counters
+    pub fn stop_counters(&mut self) -> io::Result<()> {
+        self.t_stop = Instant::now();
+        let mut res: Vec<io::Error> = self.ctrs.iter_mut().map(|c| c.stop()).filter_map(|c| c.err()).collect();
+        match res.pop() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Counter value by name
+    pub fn try_get(&self, name: &str) -> Option<f64> {
+        self.names.iter().position(|n| n == name).map(|i| self.counter(i))
+    }
+
+    /// Counter value by name, or `NaN` if the name is unknown.
+    pub fn get(&self, name: &str) -> f64 {
+        self.try_get(name).unwrap_or(f64::NAN)
+    }
+
+    /// Derived metrics
+    pub fn duration(&self) -> f64 {
+        self.t_stop.duration_since(self.t_start).as_secs_f64()
+    }
+
+    pub fn duration_ns(&self) -> u128 {
+        self.t_stop.duration_since(self.t_start).as_nanos()
+    }
+
+    pub fn ipc(&self) -> f64 {
+        self.get("instructions") / self.get("cycles")
+    }
+    pub fn cpus(&self) -> f64 {
+        self.get("task-clock") / (self.duration_ns() as f64)
+    }
+    pub fn ghz(&self) -> f64 {
+        self.get("cycles") / self.get("task-clock")
+    }
+
+    /// Finalize a builder spec, converting it into a PerfCounter instance
+    fn finalize_builder(b: &mut Builder) -> io::Result<CounterState> {
+        let built = b
+            .on_cpu(-1) // all cpus
+            .for_pid(0) // calling process
+            .inherit()
+            .disable() // start disabled
+            .enable_read_format_time_enabled() // multiplexing counters
+            .enable_read_format_time_running()
+            .enable_read_format_id()
+            .finish()?; // build
+        Ok(built.into())
+    }
+
+    /// Append CSV columns to `hdr` / `dat` respecting `scale`.
+    pub fn write_columns(&self, scale: u64, mut cols: impl ColumnWriter) {
+        for (i, name) in self.names.iter().enumerate() {
+            cols.write_f64(name.as_str(), self.counter(i) / scale as f64, 2);
+        }
+        cols.write_u64(&"scale".to_string(), scale);
+        for (name, val) in [("IPC", self.ipc()), ("CPUs", self.cpus()), ("GHz", self.ghz())].into_iter() {
+            cols.write_f64(name, val, 2);
+        }
+    }
+
+    /// Print the CSV columns to stdout
+    pub fn print_columns(&self, scale: u64, header: bool) {
+        let mut hdr = String::new();
+        let mut dat = String::new();
+        self.write_columns(scale, (&mut hdr, &mut dat));
+        if header {
+            println!("{}", hdr);
+        }
+        println!("{}", dat);
+    }
+
+    /// Counter value by index.
+    fn counter(&self, idx: usize) -> f64 {
+        self.ctrs[idx].read()
+    }
+
+    /// Read current counters into their `end` snapshot, without stopping.
+    pub fn fetch_current_counters(&mut self) -> io::Result<()> {
+        self.t_stop = Instant::now();
+        let mut res: Vec<io::Error> = self.ctrs.iter_mut().map(|c| c.fetch_current()).filter_map(|r| r.err()).collect();
+        match res.pop() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Advance the slice window by setting `start = end` for every counter.
+    pub fn advance_counter_start_to_end(&mut self) {
+        self.t_start = self.t_stop;
+        self.ctrs.iter_mut().for_each(|c| c.advance_start_to_end());
+    }
+}
+
+unsafe impl Send for PerfEvent {}
+
+////////////////////////////////////////////////////////////////////////////////
+// BenchmarkParameters
+
+/// Free-form benchmark meta-data printed as columns.
+#[derive(Default, Clone)]
+pub struct BenchmarkParameters(BTreeMap<String, String>);
+impl BenchmarkParameters {
+    pub fn new<S1: Into<String>, S2: Into<String>>(params: impl IntoIterator<Item = (S1, S2)>) -> Self {
+        let mut m = Self(BTreeMap::new());
+        m.set_all(params);
+        m
+    }
+    pub fn set<K: Into<String>, V: Into<String>>(&mut self, k: K, v: V) {
+        self.0.insert(k.into(), v.into());
+    }
+    pub fn with<K: Into<String>, V: Into<String>>(mut self, k: K, v: V) -> Self {
+        self.set(k, v);
+        self
+    }
+    pub fn set_all<S1: Into<String>, S2: Into<String>>(&mut self, params: impl IntoIterator<Item = (S1, S2)>) {
+        params.into_iter().for_each(|(k, v)| {
+            self.0.insert(k.into(), v.into());
+        });
+    }
+    fn write_columns(&self, mut cols: impl ColumnWriter) {
+        for (k, v) in &self.0 {
+            cols.write_str(k, v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    #[test]
+    fn sleep_only() {
+        let params = BenchmarkParameters::default();
+        {
+            let _block = PerfEventBlock::default_events(1, params, true);
+            sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn long_computation_with_black_box() {
+        PerfEventBlock::default_params(1000, true).measure(|p| {
+            let mut res = 1;
+            for i in 1..(1000 * p.scale()) {
+                p.black_box(res += i);
+            }
+            p.param("res", res.to_string());
+        });
+    }
+
+    #[test]
+    fn custom_events() {
+        PerfEventBlock::new(
+            1000 * 1000,
+            Events::default().add_all([
+                ("tlb-miss", Builder::from_cache_event(CacheId::DTLB, CacheOpId::Read, CacheOpResultId::Miss)),
+                ("page-faults", Builder::from_software_event(SoftwareEventType::PageFaults)),
+            ]),
+            BenchmarkParameters::default(),
+            true,
+        )
+        .measure(|p| {
+            let mut res = 1;
+            for i in 1..p.scale() {
+                p.black_box(res += i);
+            }
+            p.param("res", res.to_string());
+        });
+    }
+
+    #[test]
+    fn manual_usage() {
+        let mut perf = PerfEvent::default();
+        perf.start_counters().expect("error starting counters");
+        let scale = 1000 * 1000 * 1000;
+        let mut _res = 1;
+        for i in 1..scale {
+            _res += i;
+        }
+        std::hint::black_box(_res);
+        perf.stop_counters().expect("error stopping counters");
+        perf.print_columns(scale, true);
+    }
+}

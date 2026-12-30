@@ -20,6 +20,13 @@ static std::unique_ptr<Backend> make_remote(const Options &opts) {
       LOG(FATAL) << "S3 support is not compiled in; reconfigure with "
                     "cmake -DWITH_S3=ON";
 #endif
+    case Options::Kind::kBtrlog:
+#ifdef MILLISCALE_WITH_BTRLOG
+      return make_btrlog_backend(opts);
+#else
+      LOG(FATAL) << "BtrLog support is not compiled in; reconfigure with "
+                    "cmake -DWITH_BTRLOG=ON";
+#endif
     default:
       LOG(FATAL) << "Unknown remote backend";
   }
