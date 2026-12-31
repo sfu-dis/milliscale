@@ -77,6 +77,7 @@ uint64_t fetch_cold_tx_interval = 0;
 uint32_t loaders = 0;
 bool recovery = false;
 uint32_t recovery_parallel_logs = 1;
+bool recovery_only = false;
 
 uint32_t flusher_thread = 0;
 uint32_t n_combine_log = 1;

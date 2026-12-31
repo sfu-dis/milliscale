@@ -53,6 +53,7 @@ DEFINE_bool(enable_perf, false,
 DEFINE_string(perf_record_event, "n/a", "Perf record event");
 DEFINE_bool(recovery, false, "Recovery from log.");
 DEFINE_uint32(recovery_parallel_logs, 1, "Number of parallel logs to recover");
+DEFINE_bool(recovery_only, false, "With -recovery, exit as soon as recovery finishes.");
 
 #if defined(SSN) || defined(SSI)
 DEFINE_bool(safesnap, false,
@@ -208,6 +209,7 @@ void bench_main(int argc, char **argv,
   ermia::config::log_compress = FLAGS_log_compress;
   ermia::config::recovery = FLAGS_recovery;
   ermia::config::recovery_parallel_logs = FLAGS_recovery_parallel_logs;
+  ermia::config::recovery_only = FLAGS_recovery_only;
   
   if (FLAGS_log_direct_io) {
     // Log buffer must be 4KB aligned if enabled

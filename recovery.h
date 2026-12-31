@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <string>
 #include <utility>
@@ -50,15 +51,25 @@ std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> GroupBySegment(
 int64_t ReadPage(const LogFile &file, char *buf, uint64_t page_size,
                  uint64_t offset);
 
-// Visits the records of one page read at page_offset, skipping blocks whose
-// CSN is below min_csn (0 visits everything).
-void ForEachRecordInPage(const char *page, uint64_t page_offset,
-                         uint64_t min_csn, const RecordFn &fn);
+constexpr uint64_t kNoMaxCsn = std::numeric_limits<uint64_t>::max();
+
+// Visits the records of one page read at page_offset, of which valid_bytes
+// were actually read, skipping blocks whose CSN is below min_csn (0 visits
+// everything). Returns false if it stopped early, and the rest of the log must
+// then be ignored: at a block whose CSN is above max_csn (block CSNs increase
+// within a log), or at a block that is cut off by the end of the data read or
+// has no valid CSN (a torn last write). Returns true if the whole page was
+// visited.
+bool ForEachRecordInPage(const char *page, uint64_t page_offset,
+                         uint64_t valid_bytes, uint64_t min_csn,
+                         const RecordFn &fn, uint64_t max_csn = kNoMaxCsn);
 
 // Visits the records of a whole file, skipping blocks whose CSN is below
-// min_csn; starts from the last page whose first CSN is <= min_csn.
+// min_csn; starts from the last page whose first CSN is <= min_csn and stops
+// at the first block whose CSN is above max_csn or that is torn.
 void ForEachRecord(const LogFile &file, char *buf, uint64_t page_size,
-                   uint64_t min_csn, const RecordFn &fn);
+                   uint64_t min_csn, const RecordFn &fn,
+                   uint64_t max_csn = kNoMaxCsn);
 
 }  // namespace recovery
 }  // namespace ermia

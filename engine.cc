@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include "engine.h"
 #include "chkpt-manager.h"
@@ -86,6 +87,12 @@ Engine::Engine() {
   ermia::dlog::initialize();
   if (ermia::config::recovery) {
     Recovery();
+    if (ermia::config::recovery_only) {
+      // Skip destructors: worker/IO threads are still running
+      std::cout << "[Recovery] recovery_only set, exiting" << std::endl;
+      std::cerr << std::flush;
+      std::_Exit(EXIT_SUCCESS);
+    }
   }
   if (ermia::config::enable_chkpt) {
     CheckpointManager::create(1024*1024);
@@ -179,12 +186,12 @@ void Engine::Recovery() {
     }
 
     uint64_t offset = ((f.size - 1) / IO_SIZE) * IO_SIZE;
-    std::memset(buff, 0, IO_SIZE);
-    if (recovery::ReadPage(f, buff, IO_SIZE, offset) <= 0) {
+    int64_t bytes = recovery::ReadPage(f, buff, IO_SIZE, offset);
+    if (bytes <= 0) {
       continue;
     }
     recovery::ForEachRecordInPage(
-        buff, offset, 0,
+        buff, offset, bytes, 0,
         [&](const dlog::log_block&, const dlog::log_record& rec, uint64_t) {
           last_io_block_csns.push_back(rec.csn);
         });
@@ -214,14 +221,14 @@ void Engine::Recovery() {
         uint64_t page_count = (f.size + IO_SIZE - 1) / IO_SIZE;
         for (uint64_t page = page_count; page > 0; --page) {
           uint64_t offset = (page - 1) * IO_SIZE;
-          std::memset(buff, 0, IO_SIZE);
-          if (recovery::ReadPage(f, buff, IO_SIZE, offset) <= 0) {
+          int64_t bytes = recovery::ReadPage(f, buff, IO_SIZE, offset);
+          if (bytes <= 0) {
             continue;
           }
 
           std::vector<uint64_t> page_csns;
           recovery::ForEachRecordInPage(
-              buff, offset, 0,
+              buff, offset, bytes, 0,
               [&](const dlog::log_block&, const dlog::log_record& rec,
                   uint64_t) { page_csns.push_back(rec.csn); });
           for (auto csn_it = page_csns.rbegin(); csn_it != page_csns.rend();
@@ -260,10 +267,23 @@ void Engine::Recovery() {
 
   std::vector<std::map<FID, OID>> himarks_vec(ermia::config::recovery_parallel_logs);
   std::vector<uint64_t> max_recovery_csn(ermia::config::recovery_parallel_logs, 0);
+  // Per-thread record counters, padded to avoid false sharing; summed after join.
+  struct alignas(64) RecoveryCount {
+    uint64_t scanned = 0;  // records read from the log (after the checkpoint)
+    uint64_t applied = 0;  // records that passed the CSN cut and were replayed
+  };
+  std::vector<RecoveryCount> recovery_counts(ermia::config::recovery_parallel_logs);
   std::atomic<uint64_t> next_idx{0};
+  // optimize_dequeue == 0 commits in CSN order, so the durable state is exactly
+  // the CSNs <= upto_csn: filter on the block's own CSN and stop scanning a log
+  // at the first block past it. Otherwise a block is replayed if all of its
+  // dependencies are durable (max_dep_csn <= upto_csn).
+  const bool cut_by_csn = ermia::config::optimize_dequeue == 0;
+  const uint64_t scan_max_csn = cut_by_csn ? upto_csn : recovery::kNoMaxCsn;
   ermia::thread::Thread::Task recovery_task = [&] (char *tid) { 
     size_t id = static_cast<size_t>(reinterpret_cast<intptr_t>(tid));
     auto& himarks = himarks_vec[id];
+    auto& count = recovery_counts[id];
     char* io_buff = new char[IO_SIZE];
     for (;;) {
       uint64_t file_idx = next_idx.fetch_add(1);
@@ -276,12 +296,14 @@ void Engine::Recovery() {
         FID f = rec.fid;
         OID o = rec.oid;
         uint64_t csn = rec.csn;
+        count.scanned++;
         const auto* tuple = reinterpret_cast<const ermia::dbtuple*>(rec.data);
         uint32_t payload_size = tuple->size;
         char* data = (char*) &tuple->value_start;
 
-        if (lb.max_dep_csn <= upto_csn) {
+        if ((cut_by_csn ? lb.csn : lb.max_dep_csn) <= upto_csn) {
           max_recovery_csn[id] = std::max(csn, max_recovery_csn[id]);
+          count.applied++;
           if (rec.type == ermia::dlog::log_record::INSERT_KEY) {
             // insert to index
             varstr v(data, payload_size);
@@ -314,7 +336,7 @@ void Engine::Recovery() {
             it->second = std::max(it->second, o);
           }
         }
-      });
+      }, scan_max_csn);
     }
     delete[] io_buff;
   };
@@ -345,6 +367,17 @@ void Engine::Recovery() {
     }
   }
   recovery_threads.clear();
+
+  RecoveryCount total;
+  for (auto& c : recovery_counts) {
+    total.scanned += c.scanned;
+    total.applied += c.applied;
+  }
+  std::cout << "[Recovery] upto_csn=" << upto_csn
+            << " max_applied_csn="
+            << *std::max_element(max_recovery_csn.begin(), max_recovery_csn.end())
+            << " scanned=" << total.scanned << " applied=" << total.applied
+            << std::endl;
   
   // Compute oid himarks
   std::map<FID, OID> final_himarks;

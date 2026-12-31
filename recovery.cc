@@ -35,8 +35,31 @@ inline const dlog::log_block *NextBlock(const dlog::log_block *lb) {
   return reinterpret_cast<const dlog::log_block *>(lb->payload + lb->capacity);
 }
 
-uint64_t PageFirstCsn(const char *page) {
-  return PageBlockCount(page) ? PageFirstBlock(page)->csn : 0;
+// The last write to a log may be torn (e.g., the process was killed mid-write),
+// leaving a page shorter than its header claims, possibly cutting a block, or
+// a run of zeros. A block is usable only if it lies entirely within the bytes
+// actually read and carries a real CSN; the first one that does not marks the
+// end of the durable log. That write never completed, so none of its
+// transactions were acknowledged.
+bool BlockIsValid(const char *page, uint64_t valid_bytes,
+                  const dlog::log_block *lb) {
+  uint64_t start = reinterpret_cast<const char *>(lb) - page;
+  if (start + sizeof(dlog::log_block) > valid_bytes) {
+    return false;
+  }
+  if (lb->csn == 0 || lb->csn == dlog::INVALID_TLOG_CSN ||
+      lb->payload_size > lb->capacity) {
+    return false;
+  }
+  return start + sizeof(dlog::log_block) + lb->capacity <= valid_bytes;
+}
+
+uint64_t PageFirstCsn(const char *page, uint64_t valid_bytes) {
+  if (valid_bytes < sizeof(uint64_t) || PageBlockCount(page) == 0) {
+    return 0;
+  }
+  const dlog::log_block *lb = PageFirstBlock(page);
+  return BlockIsValid(page, valid_bytes, lb) ? lb->csn : 0;
 }
 
 void ForEachRecordInBlock(const dlog::log_block *lb, uint64_t block_offset,
@@ -61,11 +84,12 @@ uint64_t FindFirstReplayPage(const LogFile &file, char *buf,
   uint64_t candidate = 0;
   while (lo < hi) {
     uint64_t mid = lo + (hi - lo) / 2;
-    if (ReadPage(file, buf, page_size, mid * page_size) <= 0) {
+    int64_t bytes = ReadPage(file, buf, page_size, mid * page_size);
+    if (bytes <= 0) {
       hi = mid;
       continue;
     }
-    uint64_t first_csn = PageFirstCsn(buf);
+    uint64_t first_csn = PageFirstCsn(buf, bytes);
     if (first_csn && first_csn <= target_csn) {
       candidate = mid;
       lo = mid + 1;
@@ -139,10 +163,17 @@ int64_t ReadPage(const LogFile &file, char *buf, uint64_t page_size,
   return io::backend()->read(file.file, buf, page_size, offset);
 }
 
-void ForEachRecordInPage(const char *page, uint64_t page_offset,
-                         uint64_t min_csn, const RecordFn &fn) {
+bool ForEachRecordInPage(const char *page, uint64_t page_offset,
+                         uint64_t valid_bytes, uint64_t min_csn,
+                         const RecordFn &fn, uint64_t max_csn) {
+  if (valid_bytes < sizeof(uint64_t)) {
+    return false;
+  }
   const dlog::log_block *lb = PageFirstBlock(page);
   for (uint64_t n = PageBlockCount(page); n > 0; --n, lb = NextBlock(lb)) {
+    if (!BlockIsValid(page, valid_bytes, lb) || lb->csn > max_csn) {
+      return false;
+    }
     if (lb->csn < min_csn) {
       continue;
     }
@@ -150,17 +181,20 @@ void ForEachRecordInPage(const char *page, uint64_t page_offset,
         page_offset + (reinterpret_cast<const char *>(lb) - page);
     ForEachRecordInBlock(lb, block_offset, fn);
   }
+  return true;
 }
 
 void ForEachRecord(const LogFile &file, char *buf, uint64_t page_size,
-                   uint64_t min_csn, const RecordFn &fn) {
+                   uint64_t min_csn, const RecordFn &fn, uint64_t max_csn) {
   uint64_t offset = FindFirstReplayPage(file, buf, page_size, min_csn);
   while (offset < file.size) {
     int64_t bytes = ReadPage(file, buf, page_size, offset);
     if (bytes <= 0) {
       break;
     }
-    ForEachRecordInPage(buf, offset, min_csn, fn);
+    if (!ForEachRecordInPage(buf, offset, bytes, min_csn, fn, max_csn)) {
+      break;
+    }
     offset += bytes;
   }
 }

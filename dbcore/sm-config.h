@@ -89,6 +89,8 @@ extern uint32_t n_combine_log;
 extern bool auto_detect;
 extern bool recovery;
 extern uint32_t recovery_parallel_logs;
+// Exit the process as soon as recovery finishes (to measure recovery alone)
+extern bool recovery_only;
 
 inline bool buff_hit() {
   thread_local foedus::assorted::UniformRandom uniform_rng;
